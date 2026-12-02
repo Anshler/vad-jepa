@@ -70,6 +70,90 @@ class MambaCache:
 
 
 # ---------------------------------------------------------------------------
+# Differentiable one-token Mamba2 step (`mamba_step_grad`).
+#
+# Mamba2.step's Triton/CUDA kernels are invisible to autograd, so under
+# bptt_horizon=1 A_log, dt_bias and the conv taps over previous inputs never
+# get a gradient. This is the same recurrence (Mamba2.step's PyTorch reference
+# branch) written out of place, with the incoming state as a constant: the
+# one-step truncated BPTT the LSTM gets. Same math, different rounding than the
+# kernel, so a run uses one or the other for both training and evaluation.
+# ---------------------------------------------------------------------------
+def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True):
+    """One differentiable Mamba2 decoding step (``ngroups == 1``).
+
+    u: ``[N, 1, d_model]``; conv_state: ``[N, conv_dim, d_conv]``;
+    ssm_state: ``[N, nheads, headdim, d_state]``.
+    Returns ``(out [N, 1, d_model], new_conv_state, new_ssm_state)``; the new
+    states are still attached to the graph, callers cache detached copies.
+    ``detach_state=False`` lets chained steps backprop through time (tests only).
+    """
+    assert m.ngroups == 1, "mamba_step_grad supports Mamba2 with ngroups == 1 only"
+    zxbcdt = m.in_proj(u.squeeze(1))
+    d_mlp = (zxbcdt.shape[-1] - 2 * m.d_ssm - 2 * m.ngroups * m.d_state - m.nheads) // 2
+    z0, x0, z, xBC, dt = torch.split(
+        zxbcdt,
+        [d_mlp, d_mlp, m.d_ssm, m.d_ssm + 2 * m.ngroups * m.d_state, m.nheads],
+        dim=-1)
+    if detach_state:
+        conv_state = conv_state.detach()
+        ssm_state = ssm_state.detach()
+    # fp32 like the kernels; autocast off so the einsums stay fp32.
+    with torch.autocast(device_type=u.device.type, enabled=False):
+        conv_new = torch.cat(
+            [conv_state[:, :, 1:], xBC.to(conv_state.dtype).unsqueeze(-1)], dim=-1)
+        xBC = (conv_new.float() * m.conv1d.weight.float().squeeze(1)).sum(dim=-1)
+        if m.conv1d.bias is not None:
+            xBC = xBC + m.conv1d.bias.float()
+        xBC = m.act(xBC)
+        x, B, C = torch.split(xBC, [m.d_ssm, m.d_state, m.d_state], dim=-1)
+        A = -torch.exp(m.A_log.float())                                   # [H]
+        dt = F.softplus(dt.float() + m.dt_bias.float())                   # [N, H]
+        dA = torch.exp(dt * A)                                            # [N, H]
+        x = x.reshape(x.shape[0], m.nheads, m.headdim)                    # [N, H, P]
+        if detach_state:
+            # Same forward as the branch below, but the state-sized update runs
+            # without autograd; its gradients reach dA, dt, x, B through terms
+            # that are exactly zero in the forward. ~Half the time and memory.
+            with torch.no_grad():
+                hC_old = torch.einsum("bhpn,bn->bhp", ssm_state.float(), C)
+                ssm_new = ssm_state.float() * dA[:, :, None, None]
+                ssm_new.add_(torch.einsum("bh,bn,bhp->bhpn", dt, B, x))
+            y = torch.einsum("bhpn,bn->bhp", ssm_new, C)                  # grad -> C
+            a = dA[:, :, None] * hC_old                                   # grad -> dA
+            v = dt[:, :, None] * x * (B * C.detach()).sum(-1)[:, None, None]  # -> dt, x, B
+            y = y + (a - a.detach()) + (v - v.detach())
+        else:
+            dBx = torch.einsum("bh,bn,bhp->bhpn", dt, B, x)               # [N, H, P, S]
+            ssm_new = ssm_state.float() * dA[:, :, None, None] + dBx
+            y = torch.einsum("bhpn,bn->bhp", ssm_new, C)                  # [N, H, P]
+        D = m.D.float()
+        y = y + (D.reshape(m.nheads, m.headdim) if m.D_has_hdim else D[:, None]) * x
+        y = y.reshape(y.shape[0], m.d_ssm)
+    if m.rmsnorm:
+        y = m.norm(y, z)
+    else:
+        y = y * m.act(z)
+    if d_mlp > 0:
+        y = torch.cat([F.silu(z0) * x0, y], dim=-1)
+    out = m.out_proj(y)
+    return (out.unsqueeze(1), conv_new.to(conv_state.dtype),
+            ssm_new.to(ssm_state.dtype))
+
+
+def _mamba2_call_grad(m, u, cache):
+    """Drop-in for ``m(u, inference_params=cache)`` under ``mamba_step_grad``.
+    The first step starts from zero states. The cache entry is replaced, not
+    written in place, because this step's graph saved the previous state."""
+    kv = cache.key_value_memory_dict.get(m.layer_idx)
+    if kv is None:
+        kv = m.allocate_inference_cache(u.shape[0], 1)
+    out, conv_new, ssm_new = _mamba2_step_grad(m, u, kv[0], kv[1])
+    cache.key_value_memory_dict[m.layer_idx] = (conv_new.detach(), ssm_new.detach())
+    return out
+
+
+# ---------------------------------------------------------------------------
 # MultiHeadAttention — from the SlotSSM reference repo (NeurIPS 2024).
 #
 # Supports *inverted* attention where softmax runs over the slot dimension
@@ -482,6 +566,7 @@ class MambaTemporalModel(nn.Module):
         self.mamba_version = mamba_version
         self.blocks = nn.ModuleList()
         self.norms = nn.ModuleList()
+        self.mamba_step_grad = False   # see `_mamba2_step_grad`; set by ClsVJEPA
 
         for i in range(num_blocks):
             if mamba_version == "mamba3":
@@ -535,8 +620,11 @@ class MambaTemporalModel(nn.Module):
         else:
             # Mamba1 / Mamba2: forward() handles step() transparently
             for blk, norm in zip(self.blocks, self.norms):
-                h = blk(norm(h.squeeze(1)).unsqueeze(1),
-                        inference_params=cache) + h
+                inp = norm(h.squeeze(1)).unsqueeze(1)
+                if self.mamba_step_grad:
+                    h = _mamba2_call_grad(blk, inp, cache) + h
+                else:
+                    h = blk(inp, inference_params=cache) + h
 
         cache.seqlen_offset += 1
         return h.squeeze(1), cache
@@ -924,6 +1012,14 @@ class SlotSSMBlock(nn.Module):
         # diffs it against the real bfaa73a:model.py at one bf16 ULP.
         self.legacy_stale_kv = False
 
+        # Old compact-path cache indexing (bare slot id, no b*K offset: batch
+        # items share item 0's cache rows). Only for re-scoring checkpoints
+        # trained with it; needs the original batch size. No-op at B=1.
+        self.legacy_shared_cache = False
+
+        # Differentiable Mamba2 step (see `_mamba2_step_grad`); set by ClsVJEPA.
+        self.mamba_step_grad = False
+
         # --- Positional embedding on the cross-attention's KV tokens --------
         # WHY THIS EXISTS (measured 2026-09-23): the slots do not use position at
         # all. Re-running findings 6.7's centroid test on the trained scale sweep
@@ -1094,6 +1190,8 @@ class SlotSSMBlock(nn.Module):
         """Run Mamba on all slots. Dense path only."""
         x = self._slot_modulate(self.time_mixer_norm(slots)).reshape(
             -1, 1, slots.shape[-1])
+        if self.mamba_step_grad:
+            return _mamba2_call_grad(self.mamba, x, cache).reshape_as(slots)
         return self.mamba(x, inference_params=cache).reshape_as(slots)
 
     def _mamba_step_sparse(self, slots, active_flat, cache):
@@ -1276,8 +1374,10 @@ class SlotSSMBlock(nn.Module):
         if self.training and self.eps_random > 0 and torch.rand(1).item() < self.eps_random:
             active_idx = torch.stack([torch.randperm(K, device=slots.device)[:self.top_k]
                                        for _ in range(B)])
-            self._gate_entropy = gate_scores.new_tensor(float(math.log(K)))
-            self._gate_balance = gate_scores.new_tensor(0.0)
+            # Built on device: new_tensor(python float) is a blocking H2D copy.
+            self._gate_entropy = torch.full((), math.log(K), dtype=gate_scores.dtype,
+                                            device=gate_scores.device)
+            self._gate_balance = gate_scores.new_zeros(())
             # Fix A: KEEP the STE gradient on eps_random steps.  The random
             # subset's update IS computed and IS evaluated, so the loss reduction
             # genuinely says whether those slots were useful.  Flowing gradient
@@ -1336,7 +1436,7 @@ class SlotSSMBlock(nn.Module):
                 raw = K * (f * p.mean(dim=0)).sum()
                 self._gate_balance = (raw - self.top_k) / (K - self.top_k)
             else:
-                self._gate_balance = gate_scores.new_tensor(0.0)
+                self._gate_balance = gate_scores.new_zeros(())
             _ste = True
 
         # --- Routing interventions (diagnostics only; None = learned top-k) ---
@@ -1385,12 +1485,18 @@ class SlotSSMBlock(nn.Module):
         #     fall through to the mask-based path (same as before).
         if not has_prev:
             mask = torch.zeros(B, K, device=slots.device, dtype=slots.dtype).scatter_(1, active_idx, 1.0)
-            active_flat = mask.reshape(-1).bool()
+            # Same rows, same ascending order as mask.reshape(-1).bool(), but without the
+            # nonzero() sync; assumes each active_idx row holds top_k distinct slots.
+            active_flat = (active_idx.sort(dim=1).values
+                           + torch.arange(B, device=slots.device).unsqueeze(1) * K).reshape(-1)
             # STE mask: same forward value as `mask`, gradient flows to the gate.
             mask_3d = mask_ste.unsqueeze(-1)
             slots = slots + cross_out * mask_3d
             x_all = self._slot_modulate(self.time_mixer_norm(slots)).reshape(-1, 1, D)
-            full_out = self.mamba(x_all, inference_params=cache).reshape(B, K, D)
+            if self.mamba_step_grad:
+                full_out = _mamba2_call_grad(self.mamba, x_all, cache).reshape(B, K, D)
+            else:
+                full_out = self.mamba(x_all, inference_params=cache).reshape(B, K, D)
             slots = slots + full_out * mask_3d
             slots = slots + self._self_attn_sparse(slots, active_flat)
             if self._diag_enabled:
@@ -1420,7 +1526,9 @@ class SlotSSMBlock(nn.Module):
         # 5. Mamba on compact active slots
         x_compact = self._slot_modulate(
             self.time_mixer_norm(compact_slots), active_idx).reshape(-1, 1, D)
-        idx_flat = active_idx.reshape(-1)                                   # [B*tk]
+        # Cache rows are laid out (b, k) -> b*K + k.
+        idx_flat = (active_idx if self.legacy_shared_cache
+                    else batch_idx * K + active_idx).reshape(-1)            # [B*tk]
         kv = cache.key_value_memory_dict[layer_idx]
         if self._content_mode in ('dense_ssm', 'dense_both'):
             # DENSE-IFY THE RECURRENT PRESERVATION: advance EVERY slot's per-slot
@@ -1442,14 +1550,27 @@ class SlotSSMBlock(nn.Module):
             # scatter because it indexed out a copy.
             x_all = self._slot_modulate(
                 self.time_mixer_norm(slots + cross_out)).reshape(-1, 1, D)
-            out_all, _, _ = self.mamba.step(x_all, kv[0], kv[1])
+            if self.mamba_step_grad:
+                out_all, c_new, s_new = _mamba2_step_grad(
+                    self.mamba, x_all, kv[0], kv[1])
+                cache.key_value_memory_dict[layer_idx] = (c_new.detach(),
+                                                          s_new.detach())
+            else:
+                out_all, _, _ = self.mamba.step(x_all, kv[0], kv[1])
             out_active = out_all.reshape(B, K, D)[batch_idx, active_idx]
         else:
             conv_active = kv[0][idx_flat]       # [B*tk, C, d_conv]
             ssm_active = kv[1][idx_flat]        # [B*tk, H, hdim, d_state]
-            out_active, _, _ = self.mamba.step(x_compact, conv_active, ssm_active)
-            kv[0][idx_flat] = conv_active       # scatter updated states back
-            kv[1][idx_flat] = ssm_active
+            if self.mamba_step_grad:
+                # conv_active / ssm_active are copies, so the scatter is safe.
+                out_active, conv_new, ssm_new = _mamba2_step_grad(
+                    self.mamba, x_compact, conv_active, ssm_active)
+                kv[0][idx_flat] = conv_new.detach()
+                kv[1][idx_flat] = ssm_new.detach()
+            else:
+                out_active, _, _ = self.mamba.step(x_compact, conv_active, ssm_active)
+                kv[0][idx_flat] = conv_active       # scatter updated states back
+                kv[1][idx_flat] = ssm_active
             out_active = out_active.squeeze(1).reshape(B, tk, D)
         compact_slots = compact_slots + out_active
 
@@ -1784,8 +1905,9 @@ class SlotSSMTemporalModel(nn.Module):
                 kv = cache.key_value_memory_dict.get(blk.mamba.layer_idx)
                 if kv is not None:
                     d = blk.slot_decay().repeat(B).view(-1, 1, 1, 1)
-                    cache.key_value_memory_dict[blk.mamba.layer_idx] = (kv[0],
-                                                                       kv[1] * d)
+                    # detach: otherwise each step's graph chains to the last one
+                    cache.key_value_memory_dict[blk.mamba.layer_idx] = (
+                        kv[0], kv[1].detach() * d)
             if blk.top_k is not None:
                 ent = ent + blk._gate_entropy
                 bal = bal + blk._gate_balance
@@ -1875,6 +1997,8 @@ class ClsVJEPA(nn.Module):
         # (tanh near-linear on [-1, 1]) -- but a run should set it explicitly.
         slot_pool_gated: bool = True,
         train_encoder: bool = False,
+        # Differentiable Mamba2 step (see `_mamba2_step_grad`); Mamba2 heads only.
+        mamba_step_grad: bool = False,
         # V-JEPA spatial-grid mode (keep patch tokens, pool spatially like Swin)
         vjepa_spatial_grid: tuple | None = None,
         patch_size: int = 16,
@@ -1968,6 +2092,8 @@ class ClsVJEPA(nn.Module):
                 slot_bias_cap=slot_bias_cap,
                 slot_pos_pe=slot_pos_pe,
             )
+            self._set_mamba_step_grad(mamba_step_grad, self.temporal.blocks,
+                                      lambda b: b.mamba)
 
             # --- Slot pooling: how the classifier reads the 32 slots ---------
             #
@@ -2131,6 +2257,8 @@ class ClsVJEPA(nn.Module):
                 d_state=mamba_d_state, d_conv=mamba_d_conv,
                 num_blocks=rnn_cell_num, mamba_version=mamba_version,
             )
+            self._set_mamba_step_grad(mamba_step_grad, [self.temporal],
+                                      lambda t: t.blocks[0])
         elif temporal_model == "none":
             self.temporal = NoTemporalModel()
         else:
@@ -2148,6 +2276,17 @@ class ClsVJEPA(nn.Module):
                 nn.ModuleList([self.lin1, self.lin2, self.lin3, self.bn]),
                 spatial_pool=sp,
             )
+
+    @staticmethod
+    def _set_mamba_step_grad(flag, owners, mamba_of):
+        """Set ``owner.mamba_step_grad``; raise for non-Mamba2 SSMs."""
+        if not flag:
+            return
+        for owner in owners:
+            kind = type(mamba_of(owner)).__name__
+            if kind != "Mamba2":
+                raise ValueError(f"mamba_step_grad supports Mamba2 only, got {kind}")
+            owner.mamba_step_grad = True
 
     def _spatial_pool_tokens(
         self, x: torch.Tensor, n_temp: int | None = None,
@@ -2364,6 +2503,7 @@ class MultiHeadVJEPA(nn.Module):
                 slot_pool_hidden=head_cfg.get("slot_pool_hidden", 128),
                 slot_pool_gated=head_cfg.get("slot_pool_gated", True),
                 train_encoder=train_encoder,
+                mamba_step_grad=bool(head_cfg.get("mamba_step_grad", False)),
                 vjepa_spatial_grid=head_cfg.get("vjepa_spatial_grid", None),
                 patch_size=head_cfg.get("patch_size", 16),
                 num_frames=head_cfg.get("num_frames", 16),
@@ -2461,6 +2601,7 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         slot_pool_gated=cfg.get("slot_pool_gated", True),
         slot_pos_pe=cfg.get("slot_pos_pe", False),
         train_encoder=cfg.get("train_encoder", False),
+        mamba_step_grad=cfg.get("mamba_step_grad", False),
         vjepa_spatial_grid=cfg.get("vjepa_spatial_grid", None),
         patch_size=cfg.get("patch_size", 16),
         num_frames=cfg.get("num_frames", 16),

@@ -185,4 +185,17 @@ def build_vjepa2_encoder(cfg) -> VJEPA2Encoder:
         checkpoint_key=cfg.get("checkpoint_key", "ema_encoder"),
         device=cfg.get("device", "cuda"),
     )
+    if not cfg.get("compile", True):
+        import fast_encoder
+
+        # Fused RoPE kernels (bit-identical eager replacement, CUDA + triton); torch.compile traces the original.
+        if torch.device(cfg.get("device", "cuda")).type == "cuda":
+            try:
+                import fast_rope
+            except ImportError as e:
+                print(f"[fast_rope] unavailable ({e}); using the original attention")
+            else:
+                fast_rope.install(raw_encoder)
+        # Contiguous residual stream, no discarded hierarchical LNs (bit-identical eager forward).
+        fast_encoder.install(raw_encoder)
     return VJEPA2Encoder(raw_encoder, pool=cfg.get("pool", "mean"))

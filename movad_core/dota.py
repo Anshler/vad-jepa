@@ -1,5 +1,6 @@
 import os
 import json
+import ctypes
 import numpy as np
 import torch
 import platform
@@ -11,8 +12,8 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 from pytorchvideo import transforms as T
 
-from torch.utils.data import DataLoader
-from movad_core.data_transform import pad_collate_videos, pad_frames, RandomVerticalFlip, RandomHorizontalFlip
+from torch.utils.data import DataLoader, default_collate
+from movad_core.data_transform import pad_collate_videos, pad_frames, padding, RandomVerticalFlip, RandomHorizontalFlip
 
 
 anomalies = [
@@ -31,6 +32,43 @@ anomalies = [
 
 def read_file(path):
     return np.asarray(Image.open(path))
+
+
+def _frames_to_tensor(frames):
+    # Letterboxed uint8 frames -> the float32 tensor torch.tensor(pad_frames(...)) gave.
+    return torch.from_numpy(frames).to(torch.float32)
+
+
+def _thwc_to_tchw(x):
+    return x.permute(0, 3, 1, 2)
+
+
+def _div255(x):
+    return x / 255.0
+
+
+_worker_libc = None  # set in train-loader workers whose malloc keeps freed memory
+
+
+def _train_worker_init(_worker_id):
+    # Large freed buffers stay in the heap instead of a fresh mmap (page faults) per allocation.
+    global _worker_libc
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mallopt(-4, 0)  # M_MMAP_MAX
+        libc.mallopt(-1, 2**31 - 1)  # M_TRIM_THRESHOLD
+        _worker_libc = libc if hasattr(libc, "malloc_trim") else None
+    except (OSError, AttributeError):
+        pass
+
+
+def _train_collate(batch):
+    out = default_collate(batch)
+    if _worker_libc is not None:
+        # Free the samples and return the heap to the OS once per batch, so an idle worker holds no batch memory.
+        batch.clear()
+        _worker_libc.malloc_trim(0)
+    return out
 
 
 def has_objects(ann):
@@ -71,16 +109,22 @@ class AnomalySubBatch(object):
 
 
 class Dota(Dataset):
+    letterbox = None  # (rows, cols): read_video returns pad_frames-letterboxed uint8 frames
+    video_dtype = None  # dtype the final video sample is cast to
+
     def __init__(
             self, root_path, phase,
             transforms={'image': None},
             VCL=None,
-            vertical_flip_prob=0., horizontal_flip_prob=0.):
+            vertical_flip_prob=0., horizontal_flip_prob=0.,
+            letterbox=None, video_dtype=None):
         self.root_path = root_path
         self.phase = phase  # 'train', 'test', 'play'
         self.transforms = transforms
         self.fps = 10
         self.VCL = VCL
+        self.letterbox = letterbox
+        self.video_dtype = video_dtype
 
         if vertical_flip_prob > 0.:
             self.vflipper = RandomVerticalFlip(vertical_flip_prob)
@@ -185,10 +229,30 @@ class Dota(Dataset):
                     idx > sub_batch.a_end:
                 path = os.path.join(frames_dir, name)
                 names.append(path)
+        if self.letterbox is not None:
+            return self._read_letterboxed(names), len(names)
         frames = np.array(list(map(read_file, names)))
         video_len_orig = len(frames)
         frames = self._add_video_filler(frames)
         return frames.astype('float32'), video_len_orig
+
+    def _read_letterboxed(self, names):
+        """pad_frames(letterbox) of the frames + filler as uint8, without the full-resolution float32 copy."""
+        rows, cols = self.letterbox
+        ims = list(map(read_file, names))
+        shape = ims[0].shape if ims else None
+        if not ims or len(shape) != 3 or shape[2] == 1 or any(im.shape != shape for im in ims):
+            # Unusual frames: the original path (same values, or the same error).
+            frames = self._add_video_filler(np.array(ims))
+            return pad_frames(self.letterbox)(frames.astype('float32')).astype(np.uint8)
+        try:
+            total = len(ims) + max(self.VCL - len(ims), 0)
+        except TypeError:
+            total = len(ims)
+        out = np.zeros((total, rows, cols, shape[2]), dtype=np.uint8)
+        for i, im in enumerate(ims):
+            out[i] = padding(im.astype(np.float32), rows, cols, shape[2])
+        return out
 
     def gather_info(self, index, sub_batch, video_len_orig):
         ann = self.annotations[index]
@@ -226,11 +290,15 @@ class Dota(Dataset):
         if hasattr(self, 'vflipper'):
             _, video_data = self.vflipper(video_data)
 
+        if self.video_dtype is not None:
+            video_data = video_data.to(self.video_dtype)
+
         return video_data, data_info
 
 
 def setup_dota(Dota, cfg, num_workers=-1,
-               VCL=None, phase=None, enable_val=False):
+               VCL=None, phase=None, enable_val=False, video_dtype=None):
+    """video_dtype: dtype of the train video samples (None keeps float32)."""
     mean = cfg.get('data_mean', [0.218, 0.220, 0.209])
     std = cfg.get('data_std', [0.277, 0.280, 0.277])
     params = {
@@ -242,14 +310,16 @@ def setup_dota(Dota, cfg, num_workers=-1,
     vertical_flip_prob = cfg.get('vertical_flip_prob', 0.)
     horizontal_flip_prob = cfg.get('horizontal_flip_prob', 0.)
 
+    # Datasets built with letterbox=input_shape already return the pad_frames output (as uint8).
+    letterbox = list(cfg.input_shape)
+
     #  def transf_train(x):
     transform_dict = {
         'image': transforms.Compose([
-            pad_frames(cfg.input_shape),
-            transforms.Lambda(lambda x: torch.tensor(x)),
+            transforms.Lambda(_frames_to_tensor),
             # [T, H, W, C] -> [T, C, H, W]
-            transforms.Lambda(lambda x: x.permute(0, 3, 1, 2)),
-            transforms.Lambda(lambda x: x / 255.0),
+            transforms.Lambda(_thwc_to_tchw),
+            transforms.Lambda(_div255),
             transforms.Normalize(params['mean'], params['std']),
             # [T, C, H, W]
         ]),
@@ -257,12 +327,11 @@ def setup_dota(Dota, cfg, num_workers=-1,
 
     transform_dict_train = {
         'image': transforms.Compose([
-            pad_frames(cfg.input_shape),
-            transforms.Lambda(lambda x: torch.tensor(x)),
+            transforms.Lambda(_frames_to_tensor),
             # [T, H, W, C] -> [T, C, H, W]
-            transforms.Lambda(lambda x: x.permute(0, 3, 1, 2)),
+            transforms.Lambda(_thwc_to_tchw),
             T.AugMix(),
-            transforms.Lambda(lambda x: x / 255.0),
+            transforms.Lambda(_div255),
             transforms.Normalize(params['mean'], params['std']),
             # [T, C, H, W]
         ]),
@@ -286,17 +355,18 @@ def setup_dota(Dota, cfg, num_workers=-1,
             transforms=transform_dict_train,
             VCL=VCL,
             vertical_flip_prob=vertical_flip_prob,
-            horizontal_flip_prob=horizontal_flip_prob)
+            horizontal_flip_prob=horizontal_flip_prob,
+            letterbox=letterbox, video_dtype=video_dtype)
         traindata_loader = DataLoader(
             dataset=train_data, batch_size=cfg.batch_size,
             shuffle=True, drop_last=True, num_workers=num_workers,
-            pin_memory=pin_memory_val)
+            pin_memory=pin_memory_val, worker_init_fn=_train_worker_init, collate_fn=_train_collate)
         print("# train set: {}".format(len(train_data)))
         cfg.update(FPS=train_data.fps)
 
         # Optionally also create the validation loader (for --enable_validation)
         if enable_val:
-            val_data = Dota(cfg.data_path, 'val', transforms=transform_dict)
+            val_data = Dota(cfg.data_path, 'val', transforms=transform_dict, letterbox=letterbox)
             # Sort descending (longest first) — the largest CUDA block is
             # allocated upfront; subsequent smaller batches reuse it.
             val_data.keys.sort(key=lambda k: val_data.metadata[k]['num_frames'], reverse=True)
@@ -308,7 +378,7 @@ def setup_dota(Dota, cfg, num_workers=-1,
     else:
         if phase == 'test':
             # validation dataset
-            test_data = Dota(cfg.data_path, 'val', transforms=transform_dict)
+            test_data = Dota(cfg.data_path, 'val', transforms=transform_dict, letterbox=letterbox)
             # Sort descending (longest first) — avoids CUDA allocator fragmentation
             test_data.keys.sort(key=lambda k: test_data.metadata[k]['num_frames'], reverse=True)
             testdata_loader = DataLoader(

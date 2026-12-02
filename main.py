@@ -56,6 +56,7 @@ from movad_core.metrics import evaluation, print_results
 from movad_core.optim import build_optimizer
 from movad_core import utils as movad_utils
 from model import build_multi_head_vjepa
+import train_overlap
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +104,9 @@ def parse_configs():
     parser.add_argument("--val_batch_size", type=int, default=2, help="Batch size for validation/test (default: 2)")
     parser.add_argument("--train_encoder", action="store_true", default=False,
                         help="Unfreeze the V-JEPA encoder and train it jointly with the temporal head(s)")
+    parser.add_argument("--mamba_step_grad", action="store_true", default=None,
+                        help="Differentiable Mamba2 step (model._mamba2_step_grad) for Mamba2-based "
+                             "heads; adds a '_stepgrad' suffix to their run names (overrides config)")
     args = parser.parse_args()
 
     # Load all configs
@@ -125,6 +129,7 @@ def parse_configs():
     _yaml_nf = cfg.get("num_frames", cfg.get("NF", 16))
     _yaml_batch = cfg.get("batch_size", 8)
     _yaml_lr = cfg.get("lr", 0.0001)
+    _yaml_step_grad = cfg.get("mamba_step_grad", False)
 
     cfg.update(vars(args))
 
@@ -150,6 +155,8 @@ def parse_configs():
         cfg.lr = _yaml_lr
     if args.num_frames is None:
         cfg.num_frames = _yaml_nf
+    if args.mamba_step_grad is None:
+        cfg.mamba_step_grad = bool(_yaml_step_grad)
 
     # NF and num_frames are the same thing — keep them in sync
     cfg.NF = cfg.num_frames
@@ -160,14 +167,26 @@ def parse_configs():
     import pathlib
 
     encoder_status = "finetuned" if cfg.get("train_encoder", False) else "frozen"
+
+    # `mamba_step_grad` only affects Mamba2-based heads; the suffix keeps those
+    # runs from overwriting runs trained without it.
+    def _uses_mamba2(hc):
+        return (hc.get("temporal_model", "lstm") in ("slotssm", "sparse_slotssm", "mamba")
+                and hc.get("mamba_version", "mamba2") == "mamba2")
+
+    # CLI flag forces every Mamba2 head; otherwise each head follows its own YAML.
+    step_grad = [bool(args.mamba_step_grad or hc.get("mamba_step_grad", False))
+                 and _uses_mamba2(hc) for hc in all_cfgs]
     cfg._head_names = [
         f"{pathlib.Path(p).stem}_VCL_{cfg.VCL}_NF_{cfg.NF}_{encoder_status}"
-        for p in args.config
+        + ("_stepgrad" if sg else "")
+        for p, sg in zip(args.config, step_grad)
     ]
     head_cfgs_flat = []
-    for name, hc in zip(cfg._head_names, all_cfgs):
+    for name, hc, sg in zip(cfg._head_names, all_cfgs, step_grad):
         entry = dict(hc)
         entry["name"] = name
+        entry["mamba_step_grad"] = sg
         head_cfgs_flat.append(entry)
     cfg._head_cfgs_flat = head_cfgs_flat
 
@@ -182,6 +201,14 @@ def set_deterministic(seed: int):
     random.seed(seed)
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.deterministic = True
+
+
+def _train_video_dtype(cfg):
+    """bf16 train batches when their only consumer is the eager V-JEPA patch embed under CUDA bf16 autocast."""
+    if (cfg.get("amp_dtype", "fp32") == "bf16" and torch.device(cfg.device).type == "cuda"
+            and not cfg.get("compile", True) and not cfg.get("model_name", "vit_base").startswith("swin")):
+        return torch.bfloat16
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +229,18 @@ def _load_head_state_dict(head, state_dict, strict=False):
     every key must match — the checkpoint should contain the full model.
     """
     head.load_state_dict(state_dict, strict=strict)
+
+
+def _head_step_grad(model, name) -> bool:
+    return bool(model.head_configs[name].get("mamba_step_grad", False))
+
+
+def _check_step_grad(model, name, ckpt):
+    """A checkpoint must run with the Mamba2 step it was trained with."""
+    if bool(ckpt.get("mamba_step_grad", False)) != _head_step_grad(model, name):
+        raise ValueError(f"[{name}] checkpoint mamba_step_grad="
+                         f"{ckpt.get('mamba_step_grad', False)} but the model has "
+                         f"{_head_step_grad(model, name)}; pass/omit --mamba_step_grad")
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +281,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "mamba_d_state", "mamba_d_conv", "mamba_expand", "mamba_version",
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
-                   "recency_lambda", "recency_rho", "gumbel_sigma"):
+                   "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad"):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -289,11 +328,16 @@ def train(cfg, model, traindata_loader, begin_epoch,
     )
     _wandb_run_id = shared_writer.id  # stored once, used for all head checkpoints
 
+    # I/O overlap (see train_overlap): side-stream H2D, early next-epoch iterator, background checkpoint writes.
+    copy_stream = torch.cuda.Stream() if torch.device(cfg.device).type == "cuda" else None
+    ckpt_saver = train_overlap.AsyncSaver()
+    early_iter = None
+
     # -------------------------------------------------------------------
     # Per-video temporal loop — MOVAD-style: each clip passes through
     # the full model (encoder → projection → temporal → classifier).
     # -------------------------------------------------------------------
-    def _run_temporal_loop(head, video_data, data_info, fb, v_len, head_name, opt):
+    def _run_temporal_loop(head, video_data, data_info, fb, v_len, head_name, opt, after_first_step=None):
         """MOVAD-style temporal training loop.
 
         Each clip ``[B, C, NF, H, W]`` passes through the full model:
@@ -323,6 +367,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
         if bptt in (None, "window", float("inf"), "full"):
             bptt = n_clip_steps
         bptt = max(int(bptt), 1)
+        if bptt > 1 and any(getattr(m, "mamba_step_grad", False) for m in head.modules()):
+            raise ValueError("mamba_step_grad is one-step truncated BPTT; use bptt_horizon=1")
 
         # Recurrent models keep (h, c) on the autograd graph between clip-steps
         # so backward can unroll through time; detachment happens at chunk
@@ -333,6 +379,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
         state = None
         slot_diag = {}
         total_loss_val = 0.0
+        loss_hist = []  # per-step losses on device; read once per batch (no per-step sync)
         frame_count = 0
 
         acc_loss = None
@@ -411,7 +458,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
             # Accumulate the loss across clip-steps; backprop through time
             # (chunked BPTT) only at boundaries.
             acc_loss = loss if acc_loss is None else acc_loss + loss
-            total_loss_val += loss.detach().item()
+            loss_hist.append(loss.detach())
+            if i == v_len - 1:
+                # Read before the last backward so it still overlaps the next batch fetch.
+                for v in torch.stack(loss_hist).tolist():
+                    total_loss_val += v
             frame_count += 1
             steps_since_bwd += 1
 
@@ -429,6 +480,10 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     state = (state[0].detach(), state[1].detach())
                 acc_loss = None
                 steps_since_bwd = 0
+                # Once per batch, after the first optimizer step (starts the next batch's H2D copy).
+                if after_first_step is not None:
+                    after_first_step()
+                    after_first_step = None
 
         return total_loss_val, frame_count, slot_diag
 
@@ -441,7 +496,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
         epoch_losses = {n: 0.0 for n in head_names}
         epoch_frames = {n: 0 for n in head_names}
 
-        loader_iter = iter(traindata_loader)
+        # Iterator made near the end of the previous epoch, used only if its RNG prediction held.
+        early = train_overlap.take_early_iter(early_iter)
+        early_iter = None
+        loader_iter = early if early is not None else iter(traindata_loader)
+        early = None
 
         video_data, data_info = next(loader_iter)
         video_data = video_data.to(cfg.device, non_blocking=True)
@@ -450,21 +509,35 @@ def train(cfg, model, traindata_loader, begin_epoch,
         n_batches = len(traindata_loader)
         pbar = tqdm(range(n_batches), desc=f"Epoch {e+1}/{cfg.epochs}")
         for j in pbar:
+            ckpt_saver.check()  # a failed background checkpoint write stops training here
             video_data = torch.swapaxes(video_data, 1, 2)
             v_len = video_data.shape[2]
 
+            # Next epoch's iterator (and its workers) a few batches early; not before validation.
+            if (j == max(n_batches - train_overlap.EARLY_BATCHES, 0) and e + 1 < cfg.epochs
+                    and not (testdata_loader is not None and (e + 1) % validation_epoch_step == 0)
+                    and train_overlap.early_iter_ok(traindata_loader)):
+                n_draws = train_overlap.cpu_draws_per_step(model) * (v_len - cfg.NF) * (n_batches - j)
+                early_iter = train_overlap.make_early_iter(traindata_loader, n_draws)
+
+            side = None
             if j < n_batches - 1:
                 next_video, next_info = next(loader_iter)
-                next_video = next_video.to(cfg.device, non_blocking=True)
-                next_info = next_info.to(cfg.device, non_blocking=True)
+                if train_overlap.SideCopy.usable(copy_stream, (next_video, next_info)):
+                    side = train_overlap.SideCopy(copy_stream, (next_video, next_info), cfg.device)
+                    next_video = next_info = None
+                else:
+                    next_video = next_video.to(cfg.device, non_blocking=True)
+                    next_info = next_info.to(cfg.device, non_blocking=True)
 
             # Train each head sequentially — MOVAD-style per-frame full forward
             postfix_parts = []
-            for name in head_names:
+            for hi, name in enumerate(head_names):
                 head = model.heads[name]
 
                 total_loss, f_count, slot_diag = _run_temporal_loop(
                     head, video_data, data_info, cfg.NF, v_len, name, optimizer[name],
+                    after_first_step=side.issue if side is not None and hi == 0 else None,
                 )
 
                 epoch_losses[name] += total_loss
@@ -495,6 +568,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
             pbar.set_postfix_str(" ".join(postfix_parts))
 
             if j < n_batches - 1:
+                if side is not None:
+                    next_video, next_info = side.wait()
                 video_data = next_video
                 data_info = next_info
 
@@ -507,9 +582,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
 
         # Checkpoint
         if (e + 1) % cfg.snapshot_interval == 0:
+            # Earlier writes finish first; an earlier failure is raised only after this checkpoint is queued.
+            ckpt_saver.join()
             for name in head_names:
                 ckpt_path = os.path.join(output_dirs[name], "checkpoints", f"model-{e+1:02d}.pt")
-                torch.save(
+                queued = ckpt_saver.save(
                     {
                         "epoch": e,
                         "model_state_dict": _head_state_dict_without_encoder(
@@ -517,10 +594,12 @@ def train(cfg, model, traindata_loader, begin_epoch,
                         ),
                         "optimizer_state_dict": optimizer[name].state_dict(),
                         "wandb_run_id": _wandb_run_id,
+                        "mamba_step_grad": _head_step_grad(model, name),
                     },
                     ckpt_path,
                 )
-                print(f"    {name} checkpoint → {ckpt_path}")
+                print(f"    {name} checkpoint → {ckpt_path}" + (" (queued, written in background)" if queued else ""))
+            ckpt_saver.check()
 
         # Validation — free training tensors first to avoid stacking
         if testdata_loader is not None and (e + 1) % validation_epoch_step == 0:
@@ -533,6 +612,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
             gc.collect()
             torch.cuda.empty_cache()
 
+            ckpt_saver.wait()  # surface a failed checkpoint write before the long validation pass
             print(f"\n  === Validation at epoch {e+1} ===")
             _evaluate_model(cfg, model, testdata_loader, e + 1, writer=shared_writer, autocast_ctx=autocast_ctx)
 
@@ -543,13 +623,15 @@ def train(cfg, model, traindata_loader, begin_epoch,
             model.train(True)
             # Training iterator is recreated at the top of the next epoch
 
+    ckpt_saver.wait()  # a failed write must raise before the wandb run is closed
     shared_writer.finish()
 
     # Save final checkpoint if not already saved at the last epoch
     if cfg.epochs % cfg.snapshot_interval != 0:
+        ckpt_saver.join()
         for name in head_names:
             ckpt_path = os.path.join(output_dirs[name], "checkpoints", f"model-{cfg.epochs:02d}.pt")
-            torch.save(
+            queued = ckpt_saver.save(
                 {
                     "epoch": cfg.epochs - 1,
                     "model_state_dict": _head_state_dict_without_encoder(
@@ -557,10 +639,13 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     ),
                     "optimizer_state_dict": optimizer[name].state_dict(),
                     "wandb_run_id": _wandb_run_id,
+                    "mamba_step_grad": _head_step_grad(model, name),
                 },
                 ckpt_path,
             )
-            print(f"    {name} final checkpoint → {ckpt_path}")
+            print(f"    {name} final checkpoint → {ckpt_path}"
+                  + (" (queued, written in background)" if queued else ""))
+    ckpt_saver.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +830,7 @@ if __name__ == "__main__":
         traindata_loader, _ = setup_dota(
             Dota, cfg, num_workers=cfg.num_workers,
             VCL=cfg.get("VCL", None), phase="train",
+            video_dtype=_train_video_dtype(cfg),
         )
 
         # Validation loader — always raw video (per-clip full-model forward)
@@ -783,6 +869,7 @@ if __name__ == "__main__":
                     "device": cfg.device,
                 })
                 ckpt = movad_utils.load_checkpoint(ckpt_cfg)
+                _check_step_grad(model, name, ckpt)
                 _load_head_state_dict(head, ckpt["model_state_dict"],
                                       strict=cfg.train_encoder)
                 opt_state_dicts[name] = ckpt.get("optimizer_state_dict")
@@ -817,6 +904,7 @@ if __name__ == "__main__":
                     "device": cfg.device,
                 })
                 ckpt = movad_utils.load_checkpoint(ckpt_cfg)
+                _check_step_grad(model, name, ckpt)
                 _load_head_state_dict(head, ckpt["model_state_dict"])
                 ep = ckpt["epoch"] + 1
                 print(f"  [{name}] loaded checkpoint epoch {ep}")
