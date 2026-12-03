@@ -31,7 +31,7 @@ from movad_core.losses import build_loss
 from movad_core.optim import build_optimizer
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--config", default="cfgs/swin_mamba.yaml",
+parser.add_argument("--config", default="cfgs/vjepa_mamba.yaml",
                     help="Path to config YAML (e.g. cfgs/swin_lstm.yaml or cfgs/vjepa_v1.yaml)")
 parser.add_argument("--checkpoint", default=None,
                     help="Override checkpoint path (uses config value if not set)")
@@ -56,12 +56,16 @@ parser.add_argument("--seed", type=int, default=42,
 parser.add_argument("--top_k", type=int, default=None,
                     help="Override top_k. top_k == num_slots makes the sparse path "
                          "equivalent to dense (verified to 5e-07).")
+parser.add_argument("--mamba_step_grad", action="store_true", default=False,
+                    help="Differentiable Mamba2 step (model._mamba2_step_grad); Mamba2 heads only.")
+parser.add_argument("--data_path", default=None, help="Dataset root for --real_data (overrides config)")
 args = parser.parse_args()
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 apply_softmax = args.softmax
 print(f"Device: {DEVICE}  |  train_encoder={args.train_encoder}  |  lr={args.lr}"
-      f"  |  epochs={args.epochs}  |  softmax={apply_softmax}  |  real_data={args.real_data}")
+      f"  |  epochs={args.epochs}  |  softmax={apply_softmax}  |  real_data={args.real_data}"
+      f"  |  mamba_step_grad={args.mamba_step_grad}")
 
 torch.manual_seed(args.seed)
 torch.cuda.manual_seed(args.seed)
@@ -79,6 +83,7 @@ if args.eps_random is not None:
     cfg.eps_random = args.eps_random
 if args.top_k is not None:
     cfg.top_k = args.top_k
+cfg.mamba_step_grad = args.mamba_step_grad
 cfg._head_cfgs_flat = [dict(cfg)]
 cfg._head_cfgs_flat[0]["name"] = "test_head"
 
@@ -107,7 +112,7 @@ model.train()
 # --- Data ---
 if args.real_data:
     # Load metadata, find the shortest video with an anomaly window
-    DATA_PATH = cfg.get("data_path", "D:/Users/Chrysenberg69420/Downloads/DoTA_dataset")
+    DATA_PATH = args.data_path or cfg.get("data_path", "D:/Users/Chrysenberg69420/Downloads/DoTA_dataset")
     meta_path = os.path.join(DATA_PATH, "metadata", "metadata_val.json")
     with open(meta_path) as f:
         metadata = json.load(f)
@@ -175,6 +180,22 @@ else:
 
 n_params = sum(p.numel() for p in head.parameters() if p.requires_grad)
 print(f"Trainable params in head: {n_params:,}")
+
+# --- Gate-reads-state readout (findings 16.9) --------------------------------
+# `gate_reads_state` adds blocks.N.state_gate, a per-block Linear over the SSM
+# state, initialised to ZERO so the arm starts as an exact copy of `proj`. The
+# question an overfit run can answer before committing to a real one is whether
+# the gradient MOVES it: if 100 epochs of overfitting -- where the model has
+# every incentive to use any available signal -- leave it at zero, the readout
+# has no gradient pressure and the arm is not worth training. If it grows, the
+# gradient does push it, which is necessary but NOT sufficient (2 synthetic
+# videos say nothing about usefulness on real data -- findings 7.2).
+_state_gate0 = {n: p.detach().norm().item()
+                for n, p in head.named_parameters() if 'state_gate' in n}
+_sg0_norm = sum(_state_gate0.values())
+if _state_gate0:
+    print(f"state_gate readout present: {len(_state_gate0)} blocks, "
+          f"init ||w|| = {_sg0_norm:.4e} (0 = the zero-init arm)")
 
 # --- Feature diversity check ---
 MAX_PAIRWISE = 2000
@@ -271,10 +292,25 @@ for epoch in range(args.epochs):
             if p.grad is not None and p.grad.norm().item() > 1e-10:
                 grads_ok += 1
         # Gate-specific: before the straight-through fix these were exactly 0.
+        # NOTE the pattern is ".gate." so it does NOT match `state_gate` -- the
+        # readout is reported separately below.
         _gg = [p.grad.norm().item() for n, p in head.named_parameters()
                if ".gate." in n and p.grad is not None]
         _gate_str = (f"  gate_grad_max={max(_gg):.2e} n_gate={len(_gg)}"
                      if _gg else "  gate_grad_max=N/A (no gate)")
+        if _state_gate0:
+            _sg = [p for n, p in head.named_parameters() if 'state_gate' in n]
+            _sgn = sum(p.detach().norm().item() for p in _sg)
+            _sgg = max((p.grad.norm().item() for p in _sg
+                        if p.grad is not None), default=0.0)
+            # Report the RAW norm, not a fraction of an "audible" scale: that
+            # scale depends on whether the readout's input is normalised, and
+            # this script cannot see that.  With the LayerNorm (findings 16.9.4)
+            # the state summary has rms ~1, so sd(state term) ~ ||w|| and the
+            # audible ||w|| is ~0.20; without it the raw summary has rms 0.086 and
+            # the audible ||w|| was ~2.4.  A 12x difference -- so a bare norm is
+            # the only honest thing to print.
+            _gate_str += (f"  state_gate||w||={_sgn:.3e} grad={_sgg:.2e}")
         print(f"  ep {epoch+1:3d}: loss={avg_loss:.6f}"
               f"  pred_range=[{all_preds.min():.4f}, {all_preds.max():.4f}]"
               f"  mean={all_preds.mean():.4f}  n_frames={all_preds.shape[1]}"
