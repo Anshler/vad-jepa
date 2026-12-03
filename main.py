@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 
 import gc
 import os
@@ -56,6 +57,7 @@ from movad_core.metrics import evaluation, print_results
 from movad_core.optim import build_optimizer
 from movad_core import utils as movad_utils
 from model import build_multi_head_vjepa
+import shared_encoder
 import train_overlap
 
 
@@ -205,7 +207,8 @@ def set_deterministic(seed: int):
 
 def _train_video_dtype(cfg):
     """bf16 train batches when their only consumer is the eager V-JEPA patch embed under CUDA bf16 autocast."""
-    if (cfg.get("amp_dtype", "fp32") == "bf16" and torch.device(cfg.device).type == "cuda"
+    amps = {hc.get("amp_dtype", cfg.get("amp_dtype", "fp32")) for hc in cfg.get("_head_cfgs_flat") or [cfg]}
+    if (amps == {"bf16"} and torch.device(cfg.device).type == "cuda"
             and not cfg.get("compile", True) and not cfg.get("model_name", "vit_base").startswith("swin")):
         return torch.bfloat16
     return None
@@ -231,6 +234,14 @@ def _load_head_state_dict(head, state_dict, strict=False):
     head.load_state_dict(state_dict, strict=strict)
 
 
+def _autocast_for(amp_cfg, per_dtype):
+    """One autocast context object per dtype; heads holding the same object can share encoder outputs."""
+    dt = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(amp_cfg)
+    if dt not in per_dtype:
+        per_dtype[dt] = torch.amp.autocast("cuda", dtype=dt) if dt else nullcontext()
+    return per_dtype[dt]
+
+
 def _head_step_grad(model, name) -> bool:
     return bool(model.head_configs[name].get("mamba_step_grad", False))
 
@@ -249,12 +260,13 @@ def _check_step_grad(model, name, ckpt):
 # Works for 1 head or N heads — same code path either way.
 # Each head has its own optimizer, checkpoint directory, and wandb
 # writer.  Losses are never summed — ``.backward()`` flows only through that
-# head's temporal + classifier parameters.  The shared encoder is frozen.
+# head's temporal + classifier parameters.  The shared encoder is frozen;
+# each clip-step is encoded once and reused by every head (shared_encoder.py).
 # ---------------------------------------------------------------------------
 def train(cfg, model, traindata_loader, begin_epoch,
           testdata_loader=None, validation_epoch_step=10,
           opt_state_dicts=None, wandb_resume_id=None):
-    """Train a MultiHeadVJEPA: encode once per batch, then loop heads sequentially.
+    """Train a MultiHeadVJEPA: encode each clip-step once (frozen encoder), then loop heads sequentially.
 
     Heads are trained **independently** — different losses, different
     optimizers, different checkpoints.  Each head's ``.backward()`` only
@@ -273,6 +285,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
     optimizer: dict[str, torch.optim.Optimizer] = {}
     output_dirs: dict[str, str] = {}
     autocast_ctx: dict[str, object] = {}
+    amp_ctx: dict = {}
 
     for name in head_names:
         hc = model.head_configs.get(name, {})
@@ -281,7 +294,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "mamba_d_state", "mamba_d_conv", "mamba_expand", "mamba_version",
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
-                   "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad"):
+                   "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype"):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -309,9 +322,10 @@ def train(cfg, model, traindata_loader, begin_epoch,
         if opt_sd is not None:
             opt.load_state_dict(opt_sd)
 
-        _amp_cfg = head_cfgs[name].get("amp_dtype", "fp32")
-        _amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(_amp_cfg)
-        autocast_ctx[name] = torch.amp.autocast("cuda", dtype=_amp_dtype) if _amp_dtype else nullcontext()
+        autocast_ctx[name] = _autocast_for(head_cfgs[name].get("amp_dtype", "fp32"), amp_ctx)
+
+    # Frozen encoder with 2+ heads: each clip-step is encoded once per batch (None otherwise).
+    shared = shared_encoder.SharedEncoder.create(model, head_names, autocast_ctx, cfg)
 
     # -------------------------------------------------------------------
     # Shared wandb writer — ONE run for all heads with metric names
@@ -337,12 +351,14 @@ def train(cfg, model, traindata_loader, begin_epoch,
     # Per-video temporal loop — MOVAD-style: each clip passes through
     # the full model (encoder → projection → temporal → classifier).
     # -------------------------------------------------------------------
-    def _run_temporal_loop(head, video_data, data_info, fb, v_len, head_name, opt, after_first_step=None):
+    def _run_temporal_loop(head, video_data, data_info, fb, v_len, head_name, opt, after_first_step=None,
+                           enc=None):
         """MOVAD-style temporal training loop.
 
         Each clip ``[B, C, NF, H, W]`` passes through the full model:
         ``head(clip, state)`` handles Swin→pool→proj→LSTM→classifier
-        (or equivalent ViT path) in one call.
+        (or equivalent ViT path) in one call.  ``enc`` (shared frozen encoder)
+        maps a clip-step to its encoder output, passed as ``enc_out``.
 
         Backprop cadence is controlled by the ``bptt_horizon`` head config:
           * ``1`` (default)          — per-frame truncated BPTT, hidden state
@@ -390,7 +406,10 @@ def train(cfg, model, traindata_loader, begin_epoch,
             clip = video_data[:, :, i - fb:i, :, :]   # [B, C, NF, H, W]
 
             with autocast_ctx[head_name]:
-                output, state = head(clip, state)
+                if enc is None:
+                    output, state = head(clip, state)
+                else:
+                    output, state = head(clip, state, enc_out=functools.partial(enc, i))
 
             flt = i >= video_len_orig
             target[flt] = -100
@@ -532,12 +551,15 @@ def train(cfg, model, traindata_loader, begin_epoch,
 
             # Train each head sequentially — MOVAD-style per-frame full forward
             postfix_parts = []
+            if shared is not None:
+                shared.start_batch(video_data, cfg.NF)
             for hi, name in enumerate(head_names):
                 head = model.heads[name]
 
                 total_loss, f_count, slot_diag = _run_temporal_loop(
                     head, video_data, data_info, cfg.NF, v_len, name, optimizer[name],
                     after_first_step=side.issue if side is not None and hi == 0 else None,
+                    enc=shared.reader(name) if shared is not None else None,
                 )
 
                 epoch_losses[name] += total_loss
@@ -564,6 +586,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     postfix_parts.append(
                         f"uf:{slot_diag['usage_frac']:.3f}"
                         f" pen:{slot_diag.get('usage_penalty', 0.0) / n:.2f}")
+            if shared is not None:
+                shared.end_batch()
 
             pbar.set_postfix_str(" ".join(postfix_parts))
 
@@ -623,6 +647,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
             model.train(True)
             # Training iterator is recreated at the top of the next epoch
 
+    if shared is not None:
+        shared_encoder.release_host_cache(cfg.device)
     ckpt_saver.wait()  # a failed write must raise before the wandb run is closed
     shared_writer.finish()
 
@@ -657,7 +683,8 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
     """Run validation/test inference and compute metrics for all heads.
 
     Each clip passes through the full model (encoder → temporal → classifier)
-    matching the original MOVAD evaluation pattern exactly.
+    matching the original MOVAD evaluation pattern exactly.  A frozen
+    encoder's output is computed once per clip and shared by the heads.
 
     Parameters
     ----------
@@ -684,9 +711,11 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
     }
 
     model.eval()
+    shared = shared_encoder.SharedEncoder.create(model, head_names, autocast_ctx or {}, cfg)
+    if shared is not None:
+        shared_encoder.release_host_cache(cfg.device)  # pinned blocks cached by the train pass
 
-    for batch_idx, batch in enumerate(tqdm(testdata_loader, desc=f"Val epoch {epoch}")):
-        video_data, data_info = batch
+    for batch_idx, (video_data, data_info) in enumerate(tqdm(testdata_loader, desc=f"Val epoch {epoch}")):
         video_data = video_data.to(cfg.device, non_blocking=True)
         data_info = data_info.to(cfg.device, non_blocking=True)
         video_data = torch.swapaxes(video_data, 1, 2)
@@ -699,8 +728,11 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
         tea_batch = data_info[:, 3]
         info_batch = data_info[:, 7:11]
 
+        if shared is not None:
+            shared.start_batch(video_data, fb)
         for name in head_names:
             head = model.heads[name]
+            enc = shared.reader(name) if shared is not None else None
 
             t_shape = (B, v_len_max - fb)
             targets = torch.full(t_shape, -100).to(cfg.device)
@@ -712,7 +744,10 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
                 clip = video_data[:, :, i - fb:i, :, :]   # [B, C, NF, H, W]
                 _ac = autocast_ctx.get(name, nullcontext()) if autocast_ctx else nullcontext()
                 with _ac:
-                    output, state = head(clip, state)       # full forward: encoder → temporal → classifier
+                    if enc is None:
+                        output, state = head(clip, state)   # full forward: encoder → temporal → classifier
+                    else:
+                        output, state = head(clip, state, enc_out=functools.partial(enc, i))
 
                 # Mask padded positions — identical pattern to training loop
                 flt = i >= video_len_orig
@@ -741,11 +776,15 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
                 res["idxs_all"].append(idx_batch[b].item())
                 res["info_all"].append(info_batch[b].tolist())
                 res["frames_counter"].append(vl)
+        if shared is not None:
+            shared.end_batch()
 
         # Periodically flush the CUDA caching allocator to release any
         # cached-but-unusable blocks back to the OS.
         if batch_idx % 50 == 0:
             torch.cuda.empty_cache()
+    if shared is not None:
+        shared_encoder.release_host_cache(cfg.device)
 
     # Save and evaluate per-head
     import pickle
@@ -807,11 +846,10 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
 def test(cfg, model, testdata_loader, epoch):
     head_names = list(model.heads.keys())
     autocast_ctx: dict[str, object] = {}
+    amp_ctx: dict = {}
     for name in head_names:
         hc = model.head_configs.get(name, {})
-        _amp_cfg = hc.get("amp_dtype", cfg.get("amp_dtype", "fp32"))
-        _amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}.get(_amp_cfg)
-        autocast_ctx[name] = torch.amp.autocast("cuda", dtype=_amp_dtype) if _amp_dtype else nullcontext()
+        autocast_ctx[name] = _autocast_for(hc.get("amp_dtype", cfg.get("amp_dtype", "fp32")), amp_ctx)
     return _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ctx=autocast_ctx)
 
 

@@ -166,6 +166,10 @@ class VJEPA2Encoder(nn.Module):
         z = self.encoder(x, training=False)  # [B, N, embed_dim]
         if return_patches:
             return z
+        return self.pool_tokens(z)
+
+    def pool_tokens(self, z: torch.Tensor) -> torch.Tensor:
+        """``[B, N, embed_dim]`` patch tokens -> the ``return_patches=False`` output."""
         if self.pool == "mean":
             return z.mean(dim=1)
         if self.pool == "cls":

@@ -35,8 +35,8 @@ def read_file(path):
 
 
 def _frames_to_tensor(frames):
-    # Letterboxed uint8 frames -> the float32 tensor torch.tensor(pad_frames(...)) gave.
-    return torch.from_numpy(frames).to(torch.float32)
+    # Keep uint8 frames, pad_frames hold integers 0..255.
+    return torch.from_numpy(np.asarray(frames, dtype=np.uint8))
 
 
 def _thwc_to_tchw(x):

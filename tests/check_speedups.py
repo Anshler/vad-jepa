@@ -354,12 +354,19 @@ def check_data(cfg, data_path, n_videos):
         mean, std = cfg.get("data_mean", [0.218, 0.220, 0.209]), cfg.get("data_std", [0.277, 0.280, 0.277])
         new_train = M.setup_dota(M.Dota, cfg, num_workers=0, VCL=cfg.VCL, phase="train", video_dtype=vdtype)[0].dataset
 
+        def exact_uint8(x):  # pad_frames output holds integers 0..255
+            u8 = x.to(torch.uint8)
+            assert torch.equal(u8.to(torch.float32), x), "letterboxed float32 frames are not integers 0..255"
+            return u8
+
         def orig_tf(augmix):  # the pre-speed-up transform: letterbox on the float32 full-size frames
+            scale = ([transforms.Lambda(exact_uint8), T.AugMix(), transforms.Lambda(lambda x: x.float() / 255.0)]
+                     if augmix else [transforms.Lambda(lambda x: x / 255.0)])  # AugMix on uint8 0..255
             return {"image": transforms.Compose(
                 [pad_frames(cfg.input_shape), transforms.Lambda(lambda x: torch.tensor(x)),
-                 transforms.Lambda(lambda x: x.permute(0, 3, 1, 2))] + ([T.AugMix()] if augmix else [])
-                + [transforms.Lambda(lambda x: x / 255.0), transforms.Normalize(mean, std)])}
+                 transforms.Lambda(lambda x: x.permute(0, 3, 1, 2))] + scale + [transforms.Normalize(mean, std)])}
 
+        # The flips are Dota's own (whole video, one draw after AugMix), so both paths share them.
         old_train = M.Dota(root, "train", transforms=orig_tf(True), VCL=cfg.VCL,
                            vertical_flip_prob=cfg.get("vertical_flip_prob", 0.0),
                            horizontal_flip_prob=cfg.get("horizontal_flip_prob", 0.0))

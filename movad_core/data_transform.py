@@ -68,25 +68,25 @@ def pad_collate_videos(batch):
     return torch.stack(padded, dim=0), torch.stack(infos, dim=0)
 
 
-class RandomVerticalFlip(torch.nn.Module):
+class _RandomVideoFlip(torch.nn.Module):
+    """Flips the whole video [T, C, H, W] with probability p (one draw per video).
+
+    Returns (indexes of the flipped frames: all or none, video).
+    """
+
     def __init__(self, p=0.5):
         super().__init__()
         self.p = p
 
     def forward(self, img):
-        coins = torch.rand(img.shape[0], device=img.device)
-        indexes = (coins > self.p).nonzero().squeeze(1).tolist()
-        img[indexes] = T.functional.vflip(img[indexes])
-        return indexes, img
+        if torch.rand(1).item() < self.p:
+            return list(range(img.shape[0])), self._flip(img)
+        return [], img
 
 
-class RandomHorizontalFlip(torch.nn.Module):
-    def __init__(self, p=0.5):
-        super().__init__()
-        self.p = p
+class RandomVerticalFlip(_RandomVideoFlip):
+    _flip = staticmethod(T.functional.vflip)
 
-    def forward(self, img):
-        coins = torch.rand(img.shape[0], device=img.device)
-        indexes = (coins > self.p).nonzero().squeeze(1).tolist()
-        img[indexes] = T.functional.hflip(img[indexes])
-        return indexes, img
+
+class RandomHorizontalFlip(_RandomVideoFlip):
+    _flip = staticmethod(T.functional.hflip)

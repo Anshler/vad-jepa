@@ -2339,9 +2339,13 @@ class ClsVJEPA(nn.Module):
         D = slots.shape[-1]
         return (slots * self.slot_query).sum(dim=-1) / (D ** 0.5)
 
-    def forward(self, x, state=None):
+    def forward(self, x, state=None, enc_out=None):
+        """``enc_out``: zero-argument callable giving ``self.encoder(x, return_patches=True)``, shared across heads.
+
+        Called where the encoder would run, so only this forward holds the tensor; it is read-only.
+        """
         if self._slot_based:
-            patches = self.encoder(x, return_patches=True)    # [B, N, embed_dim]
+            patches = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, embed_dim]
             if self._use_spatial_grid:
                 patches = self._spatial_pool_tokens(patches, self._vjepa_n_temp)
             slots, new_state = self.temporal(patches, state)  # [B, K, D]
@@ -2355,13 +2359,15 @@ class ClsVJEPA(nn.Module):
             return self.classifier(pooled), new_state
 
         if self._keep_patches:
-            x = self.encoder(x, return_patches=True)           # [B, N, D]
+            x = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, D]
             x = self._spatial_pool_tokens(x, self._vjepa_n_temp).reshape(x.shape[0], -1)
         elif self._is_swin:
-            x = self.encoder(x, return_patches=True)           # [B, 36, embed_dim]
+            x = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, 36, embed_dim]
             x = x.transpose(1, 2).flatten(1)                   # [B, C*36]  (spatial-fast → MOVAD-compatible order)
-        else:
+        elif enc_out is None:
             x = self.encoder(x)                                # [B, embed_dim]
+        else:
+            x = self.encoder.pool_tokens(enc_out())            # same pooling as self.encoder(x)
         x = self.bn(x)
         x = F.relu(self.lin1(x))
         x = self.drop(x)
