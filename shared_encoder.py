@@ -280,4 +280,11 @@ class SharedEncoder:
         while self.flags and self.flags[0][1].query():
             bad |= bool(self.flags.pop(0)[0])
         if bad:
+            self.flags.clear()  # report once, never in a later run
             raise RuntimeError(_IN_PLACE)
+
+    def check(self):
+        """Wait for pending training flags and raise if any is set (before a checkpoint)."""
+        for _, ev in self.flags:
+            ev.synchronize()
+        self._settle()

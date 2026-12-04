@@ -606,6 +606,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
 
         # Checkpoint
         if (e + 1) % cfg.snapshot_interval == 0:
+            if shared is not None:
+                shared.check()  # no checkpoint after an in-place change to the shared encoder output
             # Earlier writes finish first; an earlier failure is raised only after this checkpoint is queued.
             ckpt_saver.join()
             for name in head_names:
