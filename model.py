@@ -67,6 +67,7 @@ except ImportError:
 class MambaCache:
     seqlen_offset: int = 0
     key_value_memory_dict: dict = field(default_factory=dict)
+    prev_slots: object = None   # last frame's output slots (`slot_carry` only)
 
 
 # ---------------------------------------------------------------------------
@@ -775,12 +776,19 @@ class SlotSSMBlock(nn.Module):
         # forward, so it is opt-in like every other flag here. Fixed rather than
         # learned, so it adds no parameters and no state-dict keys.
         slot_pos_pe: bool = False,
+        # Sparse only: slots 0..always_active-1 are written every frame (fast);
+        # the gate picks the other top_k - always_active (persistent). 0 = off.
+        always_active: int = 0,
     ):
         super().__init__()
         _require_mamba()
         self.top_k = top_k
         self.num_slots = num_slots
         self.eps_random = eps_random
+        self.always_active = int(always_active)
+        if self.always_active and (top_k is None or not 0 < self.always_active <= top_k):
+            raise ValueError(f"always_active={always_active} needs a sparse block with "
+                             f"top_k >= always_active (top_k={top_k})")
         self.use_inverted_attention = use_inverted_attention
         # Multiplies the cross-attention logits before the softmax. 1.0 is
         # neutral. Applies to BOTH the dense and sparse paths, because the
@@ -1372,8 +1380,15 @@ class SlotSSMBlock(nn.Module):
         p = gate_scores.softmax(dim=-1)                              # [B, K]
 
         if self.training and self.eps_random > 0 and torch.rand(1).item() < self.eps_random:
-            active_idx = torch.stack([torch.randperm(K, device=slots.device)[:self.top_k]
-                                       for _ in range(B)])
+            if self.always_active:
+                n = self.always_active
+                fixed = torch.arange(n, device=slots.device)
+                active_idx = torch.stack([
+                    torch.cat([fixed, n + torch.randperm(K - n, device=slots.device)[:self.top_k - n]])
+                    for _ in range(B)])
+            else:
+                active_idx = torch.stack([torch.randperm(K, device=slots.device)[:self.top_k]
+                                          for _ in range(B)])
             # Built on device: new_tensor(python float) is a blocking H2D copy.
             self._gate_entropy = torch.full((), math.log(K), dtype=gate_scores.dtype,
                                             device=gate_scores.device)
@@ -1408,6 +1423,9 @@ class SlotSSMBlock(nn.Module):
             if self.training and self.gumbel_sigma > 0 and self._route_override is None:
                 u = torch.rand_like(biased).clamp_min(1e-20)
                 biased = biased + self.gumbel_sigma * (-torch.log(-torch.log(u)))
+            if self.always_active:
+                n = self.always_active
+                biased = torch.cat([torch.full_like(biased[:, :n], float("inf")), biased[:, n:]], dim=1)
             _, active_idx = biased.topk(self.top_k, dim=1)           # [B, top_k]
             entropy = -(p * (p + 1e-9).log()).sum(dim=-1).mean()     # scalar
             # Diagnostic-only (reported by get_diagnostics and the mechanism
@@ -1442,6 +1460,13 @@ class SlotSSMBlock(nn.Module):
         # --- Routing interventions (diagnostics only; None = learned top-k) ---
         if self._route_override is not None:
             active_idx = self._route_override(gate_scores, active_idx, self)
+            if self.always_active:
+                # Keep the fixed slots; the override picks only the routed ones, in its order.
+                pri = torch.zeros(B, K, device=slots.device)
+                pri.scatter_(1, active_idx, torch.arange(self.top_k, 0, -1, device=slots.device,
+                                                         dtype=pri.dtype).expand(B, -1))
+                pri[:, :self.always_active] = float("inf")
+                active_idx = pri.topk(self.top_k, dim=1).indices
 
         # Straight-through mask: forward value is the hard top-k mask, backward
         # passes through p, so the hard selection is trainable.  Built AFTER the
@@ -1721,12 +1746,18 @@ class SlotSSMTemporalModel(nn.Module):
         # Fixed 2D sincos positional embedding on the cross-attention's tokens.
         # See SlotSSMBlock for why it exists and what it can/cannot do at init.
         slot_pos_pe: bool = False,
+        # Sparse only: number of slots written every frame (see SlotSSMBlock).
+        always_active_slots: int = 0,
+        # Each frame starts from slots_init + slot_carry * rms(slots_init) *
+        # LN(previous frame's output slots), detached. 0 = off (fresh start).
+        slot_carry: float = 0.0,
     ):
         super().__init__()
         _require_mamba()
         self.num_slots = num_slots
         self.slot_dim = slot_dim
         self.top_k = top_k
+        self.slot_carry = float(slot_carry)
         # NOTE: not gated on top_k, unlike eps_random/gumbel/balance/recency.
         # Those live in the sparse gate, so they can be sparse-only. The flat
         # cross-attention this corrects is in the shared block, upstream of the
@@ -1769,6 +1800,7 @@ class SlotSSMTemporalModel(nn.Module):
                 slot_bias_gamma=slot_bias_gamma,
                 slot_bias_cap=slot_bias_cap,
                 slot_pos_pe=slot_pos_pe,
+                always_active=always_active_slots if top_k is not None else 0,
             )
             for i in range(num_blocks)
         ])
@@ -1887,6 +1919,11 @@ class SlotSSMTemporalModel(nn.Module):
             cache = MambaCache()
 
         slots = self.slots_init.expand(B, -1, -1)
+        if self.slot_carry and cache.prev_slots is not None:
+            prev = cache.prev_slots
+            r = self.slots_init.detach().float().pow(2).mean().sqrt()
+            carry = F.layer_norm(prev.float(), prev.shape[-1:]) * (self.slot_carry * r)
+            slots = slots + carry.to(slots.dtype)
         ent = 0.0
         bal = 0.0
         usage = torch.tensor(0.0)
@@ -1927,6 +1964,8 @@ class SlotSSMTemporalModel(nn.Module):
         if self._diag_slots is not None:
             self._diag_slots.append(slots.detach().cpu())
 
+        if self.slot_carry:
+            cache.prev_slots = slots.detach()
         cache.seqlen_offset += 1
         return slots, cache                                          # [B, K, D]
 
@@ -1996,6 +2035,16 @@ class ClsVJEPA(nn.Module):
         # gated is the form the literature recommends for the regime we measured
         # (tanh near-linear on [-1, 1]) -- but a run should set it explicitly.
         slot_pool_gated: bool = True,
+        # 'pool' (default): classify the attention-pooled slot vector.
+        # 'slot_lse': classify every slot, combine the per-slot margins as
+        # tau * logsumexp(log a_k + d_k / tau) with the pool weights a_k.
+        slot_readout: str = 'pool',
+        slot_readout_tau: float = 1.0,
+        # Sparse only: slots written every frame (see SlotSSMBlock). 0 = off.
+        always_active_slots: int = 0,
+        # Carry the previous frame's slots into this frame's start (see
+        # SlotSSMTemporalModel). 0 = off.
+        slot_carry: float = 0.0,
         train_encoder: bool = False,
         # Differentiable Mamba2 step (see `_mamba2_step_grad`); Mamba2 heads only.
         mamba_step_grad: bool = False,
@@ -2091,9 +2140,17 @@ class ClsVJEPA(nn.Module):
                 slot_bias_gamma=slot_bias_gamma,
                 slot_bias_cap=slot_bias_cap,
                 slot_pos_pe=slot_pos_pe,
+                always_active_slots=always_active_slots if is_sparse else 0,
+                slot_carry=slot_carry,
             )
             self._set_mamba_step_grad(mamba_step_grad, self.temporal.blocks,
                                       lambda b: b.mamba)
+            if slot_readout not in ('pool', 'slot_lse'):
+                raise ValueError(f"slot_readout must be 'pool' or 'slot_lse', got {slot_readout!r}")
+            if not slot_readout_tau > 0:
+                raise ValueError(f"slot_readout_tau must be > 0, got {slot_readout_tau}")
+            self.slot_readout = str(slot_readout)
+            self.slot_readout_tau = float(slot_readout_tau)
 
             # --- Slot pooling: how the classifier reads the 32 slots ---------
             #
@@ -2339,6 +2396,23 @@ class ClsVJEPA(nn.Module):
         D = slots.shape[-1]
         return (slots * self.slot_query).sum(dim=-1) / (D ** 0.5)
 
+    def slot_margins(self, slots):
+        """Classifier margin ``l1 - l0`` for every slot, ``[B, K]``.
+
+        Dropout masks are drawn once per sample and shared by all K slots, so
+        identical slots give identical margins in training too.
+        """
+        x = slots
+        for m in self.classifier:
+            if isinstance(m, nn.Dropout):
+                if self.training and m.p > 0:
+                    keep = torch.empty(x.shape[0], 1, x.shape[-1], device=x.device,
+                                       dtype=x.dtype).bernoulli_(1 - m.p)
+                    x = x * keep / (1 - m.p)
+            else:
+                x = m(x)
+        return x[..., 1] - x[..., 0]
+
     def forward(self, x, state=None, enc_out=None):
         """``enc_out``: zero-argument callable giving ``self.encoder(x, return_patches=True)``, shared across heads.
 
@@ -2349,6 +2423,13 @@ class ClsVJEPA(nn.Module):
             if self._use_spatial_grid:
                 patches = self._spatial_pool_tokens(patches, self._vjepa_n_temp)
             slots, new_state = self.temporal(patches, state)  # [B, K, D]
+            if self.slot_readout == 'slot_lse':
+                scores = self.pool_scores(slots)                # [B, K]
+                self._last_pool_attn = scores.softmax(dim=-1).detach()
+                tau = self.slot_readout_tau
+                z = tau * torch.logsumexp(scores.float().log_softmax(dim=-1)
+                                          + self.slot_margins(slots).float() / tau, dim=-1)
+                return torch.stack([torch.zeros_like(z), z], dim=-1), new_state
             # Learned attention-pool over slots. See __init__ for why 'dot'
             # measures as an arithmetic mean and 'attn' is the fix.
             attn = self.pool_scores(slots).softmax(dim=-1)     # [B, K]
@@ -2508,6 +2589,10 @@ class MultiHeadVJEPA(nn.Module):
                 slot_pool=head_cfg.get("slot_pool", "dot"),
                 slot_pool_hidden=head_cfg.get("slot_pool_hidden", 128),
                 slot_pool_gated=head_cfg.get("slot_pool_gated", True),
+                slot_readout=head_cfg.get("slot_readout", "pool"),
+                slot_readout_tau=head_cfg.get("slot_readout_tau", 1.0),
+                always_active_slots=head_cfg.get("always_active_slots", 0),
+                slot_carry=head_cfg.get("slot_carry", 0.0),
                 train_encoder=train_encoder,
                 mamba_step_grad=bool(head_cfg.get("mamba_step_grad", False)),
                 vjepa_spatial_grid=head_cfg.get("vjepa_spatial_grid", None),
@@ -2606,6 +2691,10 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         slot_pool_hidden=cfg.get("slot_pool_hidden", 128),
         slot_pool_gated=cfg.get("slot_pool_gated", True),
         slot_pos_pe=cfg.get("slot_pos_pe", False),
+        slot_readout=cfg.get("slot_readout", "pool"),
+        slot_readout_tau=cfg.get("slot_readout_tau", 1.0),
+        always_active_slots=cfg.get("always_active_slots", 0),
+        slot_carry=cfg.get("slot_carry", 0.0),
         train_encoder=cfg.get("train_encoder", False),
         mamba_step_grad=cfg.get("mamba_step_grad", False),
         vjepa_spatial_grid=cfg.get("vjepa_spatial_grid", None),

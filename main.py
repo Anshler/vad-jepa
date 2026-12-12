@@ -254,6 +254,27 @@ def _check_step_grad(model, name, ckpt):
                          f"{_head_step_grad(model, name)}; pass/omit --mamba_step_grad")
 
 
+# Head flags that change the forward without adding parameters, with their defaults.
+_ARCH_DEFAULTS = {"slot_readout": "pool", "slot_readout_tau": 1.0,
+                  "always_active_slots": 0, "slot_carry": 0.0}
+
+
+def _arch_flags(model, name) -> dict:
+    hc = model.head_configs[name]
+    return {k: hc.get(k, v) for k, v in _ARCH_DEFAULTS.items()}
+
+
+def _check_arch_flags(model, name, ckpt, strict):
+    """Error on a flag mismatch when evaluating; warn (warm start) when training."""
+    saved = {**_ARCH_DEFAULTS, **ckpt.get("arch_flags", {})}
+    current = _arch_flags(model, name)
+    if saved != current:
+        msg = f"[{name}] checkpoint arch flags {saved} != config {current}"
+        if strict:
+            raise ValueError(msg)
+        print(f"  {msg}: warm start")
+
+
 # ---------------------------------------------------------------------------
 # Training loop — one encode → N independent temporal trainings
 #
@@ -294,7 +315,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "mamba_d_state", "mamba_d_conv", "mamba_expand", "mamba_version",
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
-                   "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype"):
+                   "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
+                   *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -621,6 +643,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                         "optimizer_state_dict": optimizer[name].state_dict(),
                         "wandb_run_id": _wandb_run_id,
                         "mamba_step_grad": _head_step_grad(model, name),
+                        "arch_flags": _arch_flags(model, name),
                     },
                     ckpt_path,
                 )
@@ -668,6 +691,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     "optimizer_state_dict": optimizer[name].state_dict(),
                     "wandb_run_id": _wandb_run_id,
                     "mamba_step_grad": _head_step_grad(model, name),
+                    "arch_flags": _arch_flags(model, name),
                 },
                 ckpt_path,
             )
@@ -910,6 +934,7 @@ if __name__ == "__main__":
                 })
                 ckpt = movad_utils.load_checkpoint(ckpt_cfg)
                 _check_step_grad(model, name, ckpt)
+                _check_arch_flags(model, name, ckpt, strict=False)
                 _load_head_state_dict(head, ckpt["model_state_dict"],
                                       strict=cfg.train_encoder)
                 opt_state_dicts[name] = ckpt.get("optimizer_state_dict")
@@ -945,6 +970,7 @@ if __name__ == "__main__":
                 })
                 ckpt = movad_utils.load_checkpoint(ckpt_cfg)
                 _check_step_grad(model, name, ckpt)
+                _check_arch_flags(model, name, ckpt, strict=True)
                 _load_head_state_dict(head, ckpt["model_state_dict"])
                 ep = ckpt["epoch"] + 1
                 print(f"  [{name}] loaded checkpoint epoch {ep}")
