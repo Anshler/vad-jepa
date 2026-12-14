@@ -256,7 +256,9 @@ def _check_step_grad(model, name, ckpt):
 
 # Head flags that change the forward without adding parameters, with their defaults.
 _ARCH_DEFAULTS = {"slot_readout": "pool", "slot_readout_tau": 1.0,
-                  "always_active_slots": 0, "slot_carry": 0.0}
+                  "always_active_slots": 0, "slot_carry": 0.0,
+                  "cross_attn_sinkhorn_iters": 0, "cross_attn_scale": 1.0,
+                  "slot_self_attn_center": False}
 
 
 def _arch_flags(model, name) -> dict:
@@ -316,7 +318,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   *_ARCH_DEFAULTS):
+                   "slot_init_std", *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -780,12 +782,13 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
                 target[flt] = -100
                 output[flt] = -100
 
+                # fp32 softmax: bf16 probabilities round to 1.0 above logit ~6
                 if cfg.get("apply_softmax", False):
-                    output = output.softmax(dim=1)
+                    output = output.float().softmax(dim=1)
 
                 targets[:, i - fb] = target.clone()
                 # Store class-1 probability (not raw logit) so threshold 0.5 is meaningful
-                prob = output if cfg.get("apply_softmax", False) else output.softmax(dim=1)
+                prob = output if cfg.get("apply_softmax", False) else output.float().softmax(dim=1)
                 outputs[:, i - fb] = prob[:, 1].clone()
 
             res = per_head[name]

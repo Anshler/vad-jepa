@@ -393,6 +393,29 @@ class MultiHeadAttention(nn.Module):
         return output
 
 
+def _sinkhorn_attention(mha, q, kv, iters, scale):
+    """Cross-attention with an ``nn.MultiheadAttention``'s weights and Sinkhorn-normalised weights.
+
+    Each round normalises every key's weights over the queries, then every query's row to 1,
+    so queries compete for keys (each key's mass approaches T/S). iters=0 is plain
+    softmax attention. Returns (out [B,T,D], attn [B,H,T,S]).
+    """
+    B, T, D = q.shape
+    S = kv.shape[1]
+    H = mha.num_heads
+    wq, wk, wv = mha.in_proj_weight.chunk(3)
+    bq, bk, bv = mha.in_proj_bias.chunk(3)
+    qh = F.linear(q, wq, bq).view(B, T, H, -1).transpose(1, 2)
+    kh = F.linear(kv, wk, bk).view(B, S, H, -1).transpose(1, 2)
+    vh = F.linear(kv, wv, bv).view(B, S, H, -1).transpose(1, 2)
+    logits = torch.matmul(qh, kh.transpose(-1, -2)).float() * (scale / math.sqrt(qh.shape[-1]))
+    for _ in range(iters):
+        logits = (logits - logits.logsumexp(dim=-2, keepdim=True)).log_softmax(dim=-1)
+    attn = logits.softmax(dim=-1)
+    out = torch.matmul(attn.to(vh.dtype), vh).transpose(1, 2).reshape(B, T, D)
+    return mha.out_proj(out), attn
+
+
 # ---------------------------------------------------------------------------
 # Parameter counting
 # ---------------------------------------------------------------------------
@@ -779,6 +802,15 @@ class SlotSSMBlock(nn.Module):
         # Sparse only: slots 0..always_active-1 are written every frame (fast);
         # the gate picks the other top_k - always_active (persistent). 0 = off.
         always_active: int = 0,
+        # Cross-attention computed from nn.MultiheadAttention's own weights (so
+        # checkpoints and init stay as they are, unlike logit_scale): logits times
+        # cross_attn_scale, then cross_attn_sinkhorn_iters Sinkhorn rounds (slots
+        # compete for patches). 1.0 / 0 = the plain module.
+        cross_attn_sinkhorn_iters: int = 0,
+        cross_attn_scale: float = 1.0,
+        # Subtract the across-slot mean of the slot self-attention update (over
+        # the active slots when sparse), so it cannot add the same vector to all.
+        slot_self_attn_center: bool = False,
     ):
         super().__init__()
         _require_mamba()
@@ -789,6 +821,15 @@ class SlotSSMBlock(nn.Module):
         if self.always_active and (top_k is None or not 0 < self.always_active <= top_k):
             raise ValueError(f"always_active={always_active} needs a sparse block with "
                              f"top_k >= always_active (top_k={top_k})")
+        self.cross_attn_sinkhorn_iters = int(cross_attn_sinkhorn_iters)
+        self.cross_attn_scale = float(cross_attn_scale)
+        if self.cross_attn_sinkhorn_iters < 0 or not self.cross_attn_scale > 0:
+            raise ValueError(f"need cross_attn_sinkhorn_iters >= 0 and cross_attn_scale > 0, got "
+                             f"{cross_attn_sinkhorn_iters}, {cross_attn_scale}")
+        self._cross_attn_manual = bool(self.cross_attn_sinkhorn_iters) or self.cross_attn_scale != 1.0
+        self.slot_self_attn_center = bool(slot_self_attn_center)
+        if self.slot_self_attn_center and top_k is not None and top_k < 2:
+            raise ValueError("slot_self_attn_center needs top_k >= 2 (one active slot would get a zero update)")
         self.use_inverted_attention = use_inverted_attention
         # Multiplies the cross-attention logits before the softmax. 1.0 is
         # neutral. Applies to BOTH the dense and sparse paths, because the
@@ -813,6 +854,9 @@ class SlotSSMBlock(nn.Module):
         self.logit_scale_learnable = bool(logit_scale_learnable)
         self._cross_attn_custom = (use_inverted_attention or logit_scale != 1.0
                                    or logit_scale_learnable)
+        if self._cross_attn_custom and self._cross_attn_manual:
+            raise ValueError("cross_attn_scale / cross_attn_sinkhorn_iters need the standard "
+                             "cross-attention (no use_inverted_attention / logit_scale)")
         if self._cross_attn_custom:
             # Single head matches the reference repo default (train.py:122):
             #   encoder_attn_num_heads=1  # for inverted attn to encourage object segmentation
@@ -826,7 +870,7 @@ class SlotSSMBlock(nn.Module):
                 slot_bias_cap=slot_bias_cap,
             )
             self._cross_attn_inverted = use_inverted_attention
-        elif _HAS_FLASH_ATTN:
+        elif _HAS_FLASH_ATTN and not self._cross_attn_manual:
             self.cross_attn = FlashMHA(embed_dim=slot_dim, num_heads=num_heads, cross_attn=True)
             self._cross_attn_inverted = False
         else:
@@ -1157,6 +1201,13 @@ class SlotSSMBlock(nn.Module):
                     self._diag_cross.append(
                         (ent.cpu(), mx.cpu(),
                          cent.cpu() if cent is not None else None))
+        elif self._cross_attn_manual:
+            out, w = _sinkhorn_attention(self.cross_attn, q, kv, self.cross_attn_sinkhorn_iters,
+                                         self.cross_attn_scale)
+            if self._diag_enabled:
+                ent, mx, cent = _attn_reduce(w.detach().mean(dim=1), grid=self._diag_grid)
+                self._diag_cross.append((ent.cpu(), mx.cpu(),
+                                         cent.cpu() if cent is not None else None))
         elif _HAS_FLASH_ATTN:
             out = self.cross_attn(x=q, x_kv=kv)
         elif self._diag_enabled:
@@ -1260,9 +1311,11 @@ class SlotSSMBlock(nn.Module):
             w = w.detach()                                         # [B, K, K]
             ent, _, _ = _attn_reduce(w)
             self._diag_self.append((ent.cpu(), w.sum(dim=1).cpu()))
-            return out
-        result = self.self_attn(x) if _HAS_FLASH_ATTN else self.self_attn(x, x, x)[0]
-        return result
+        else:
+            out = self.self_attn(x) if _HAS_FLASH_ATTN else self.self_attn(x, x, x)[0]
+        if self.slot_self_attn_center:
+            out = out - out.mean(dim=1, keepdim=True)
+        return out
 
     def _self_attn_sparse(self, slots, active_flat):
         """Active slots query; all slots serve as KV (read-only memory).
@@ -1283,6 +1336,8 @@ class SlotSSMBlock(nn.Module):
             self._diag_self.append((ent.cpu(), w.sum(dim=1).cpu()))
         else:
             out_active = self.self_attn(q, kv, kv)[0]
+        if self.slot_self_attn_center:
+            out_active = out_active - out_active.mean(dim=1, keepdim=True)
 
         out = torch.zeros(B, K, D, device=slots.device, dtype=out_active.dtype)
         out_flat = out.reshape(B * K, D)
@@ -1629,6 +1684,8 @@ class SlotSSMBlock(nn.Module):
             self._diag_self.append((ent.cpu(), read_mass.cpu()))
         else:
             sa_out = self.self_attn(compact_q, full_kv, full_kv)[0]    # [B, tk, D]
+        if self.slot_self_attn_center:
+            sa_out = sa_out - sa_out.mean(dim=1, keepdim=True)
         compact_slots = compact_slots + sa_out
 
         # 8. Final write-back, weighted by the straight-through mask so the gate
@@ -1751,9 +1808,17 @@ class SlotSSMTemporalModel(nn.Module):
         # Each frame starts from slots_init + slot_carry * rms(slots_init) *
         # LN(previous frame's output slots), detached. 0 = off (fresh start).
         slot_carry: float = 0.0,
+        # Sinkhorn cross-attention (see SlotSSMBlock). 0 = off.
+        cross_attn_sinkhorn_iters: int = 0,
+        cross_attn_scale: float = 1.0,
+        slot_self_attn_center: bool = False,
+        # Std of slots_init at construction. Same random draws, only rescaled.
+        slot_init_std: float = 0.02,
     ):
         super().__init__()
         _require_mamba()
+        if not slot_init_std > 0:
+            raise ValueError(f"slot_init_std must be > 0, got {slot_init_std}")
         self.num_slots = num_slots
         self.slot_dim = slot_dim
         self.top_k = top_k
@@ -1775,7 +1840,7 @@ class SlotSSMTemporalModel(nn.Module):
         self.gate_reads_state = bool(gate_reads_state)
         self.gate_state_init = float(gate_state_init)
 
-        self.slots_init = nn.Parameter(torch.randn(1, num_slots, slot_dim) * 0.02)
+        self.slots_init = nn.Parameter(torch.randn(1, num_slots, slot_dim) * slot_init_std)
 
         self.blocks = nn.ModuleList([
             SlotSSMBlock(
@@ -1801,6 +1866,9 @@ class SlotSSMTemporalModel(nn.Module):
                 slot_bias_cap=slot_bias_cap,
                 slot_pos_pe=slot_pos_pe,
                 always_active=always_active_slots if top_k is not None else 0,
+                cross_attn_sinkhorn_iters=cross_attn_sinkhorn_iters,
+                cross_attn_scale=cross_attn_scale,
+                slot_self_attn_center=slot_self_attn_center,
             )
             for i in range(num_blocks)
         ])
@@ -2045,6 +2113,12 @@ class ClsVJEPA(nn.Module):
         # Carry the previous frame's slots into this frame's start (see
         # SlotSSMTemporalModel). 0 = off.
         slot_carry: float = 0.0,
+        # Sinkhorn cross-attention (see SlotSSMBlock). 0 = off.
+        cross_attn_sinkhorn_iters: int = 0,
+        cross_attn_scale: float = 1.0,
+        slot_self_attn_center: bool = False,
+        # Std of slots_init at construction (see SlotSSMTemporalModel).
+        slot_init_std: float = 0.02,
         train_encoder: bool = False,
         # Differentiable Mamba2 step (see `_mamba2_step_grad`); Mamba2 heads only.
         mamba_step_grad: bool = False,
@@ -2142,6 +2216,10 @@ class ClsVJEPA(nn.Module):
                 slot_pos_pe=slot_pos_pe,
                 always_active_slots=always_active_slots if is_sparse else 0,
                 slot_carry=slot_carry,
+                cross_attn_sinkhorn_iters=cross_attn_sinkhorn_iters,
+                cross_attn_scale=cross_attn_scale,
+                slot_self_attn_center=slot_self_attn_center,
+                slot_init_std=slot_init_std,
             )
             self._set_mamba_step_grad(mamba_step_grad, self.temporal.blocks,
                                       lambda b: b.mamba)
@@ -2593,6 +2671,10 @@ class MultiHeadVJEPA(nn.Module):
                 slot_readout_tau=head_cfg.get("slot_readout_tau", 1.0),
                 always_active_slots=head_cfg.get("always_active_slots", 0),
                 slot_carry=head_cfg.get("slot_carry", 0.0),
+                cross_attn_sinkhorn_iters=head_cfg.get("cross_attn_sinkhorn_iters", 0),
+                cross_attn_scale=head_cfg.get("cross_attn_scale", 1.0),
+                slot_self_attn_center=head_cfg.get("slot_self_attn_center", False),
+                slot_init_std=head_cfg.get("slot_init_std", 0.02),
                 train_encoder=train_encoder,
                 mamba_step_grad=bool(head_cfg.get("mamba_step_grad", False)),
                 vjepa_spatial_grid=head_cfg.get("vjepa_spatial_grid", None),
@@ -2695,6 +2777,10 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         slot_readout_tau=cfg.get("slot_readout_tau", 1.0),
         always_active_slots=cfg.get("always_active_slots", 0),
         slot_carry=cfg.get("slot_carry", 0.0),
+        cross_attn_sinkhorn_iters=cfg.get("cross_attn_sinkhorn_iters", 0),
+        cross_attn_scale=cfg.get("cross_attn_scale", 1.0),
+        slot_self_attn_center=cfg.get("slot_self_attn_center", False),
+        slot_init_std=cfg.get("slot_init_std", 0.02),
         train_encoder=cfg.get("train_encoder", False),
         mamba_step_grad=cfg.get("mamba_step_grad", False),
         vjepa_spatial_grid=cfg.get("vjepa_spatial_grid", None),

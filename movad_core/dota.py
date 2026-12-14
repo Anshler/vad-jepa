@@ -154,8 +154,10 @@ class Dota(Dataset):
             frames_dir = os.path.join(self.root_path, 'frames', key, 'images')
             self._frame_files[key] = sorted(os.listdir(frames_dir))
 
-        # Build video_name → index map — avoid O(n) keys.index() in gather_info
+        # video_name → metadata index
         self._key_index = {key: idx for idx, key in enumerate(self.keys)}
+        # setup_dota re-sorts self.keys in place; annotations are looked up by key.
+        self._ann_by_key = dict(zip(self.keys, self.annotations))
 
     def _load_anns(self):
         self.keys = list(self.metadata.keys())
@@ -255,11 +257,11 @@ class Dota(Dataset):
         return out
 
     def gather_info(self, index, sub_batch, video_len_orig):
-        ann = self.annotations[index]
+        ann = self._ann_by_key[self.keys[index]]
         label = sub_batch.label
         return np.array([
             video_len_orig,
-            self._key_index[ann['video_name']],
+            index,  # loader position; stored as `idxs` in the eval pickles
             sub_batch.a_start,
             sub_batch.a_end,
             label,
