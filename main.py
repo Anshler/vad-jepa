@@ -74,6 +74,20 @@ import train_overlap
 # and output sections are shared.  Each config contributes its temporal-model
 # variant as an independent head.  Head name = config basename minus ``.yaml``.
 # ---------------------------------------------------------------------------
+def _parse_bptt(v):
+    """``bptt_horizon`` as an int >= 1 or ``"window"`` (None: the whole window, as the training loop reads it)."""
+    if v is None:
+        return "window"
+    if isinstance(v, str) and v.strip().lower() in ("window", "full", "inf"):
+        return "window"
+    if isinstance(v, float) and v == float("inf"):
+        return "window"
+    n = int(v)
+    if n < 1:
+        raise ValueError(f"bptt_horizon must be >= 1 or 'window', got {v!r}")
+    return n
+
+
 def parse_configs():
     parser = argparse.ArgumentParser(description="V-JEPA 2.1 + MOVAD anomaly detection")
     _DEFAULT_CONFIGS = [
@@ -109,6 +123,14 @@ def parse_configs():
     parser.add_argument("--mamba_step_grad", action="store_true", default=None,
                         help="Differentiable Mamba2 step (model._mamba2_step_grad) for Mamba2-based "
                              "heads; adds a '_stepgrad' suffix to their run names (overrides config)")
+    parser.add_argument("--bptt_horizon", default=None,
+                        help="Clip-steps per backward/optimizer step: an integer, or 'window' for the whole "
+                             "training window (1 = per clip-step). Mamba2 heads need --mamba_step_grad. "
+                             "Adds a '_bptt<N>' suffix to run names when not 1 (overrides config)")
+    parser.add_argument("--slot_timescale_spread", type=float, default=None,
+                        help="Slot k's Mamba dt is scaled by spread ** (2k/(K-1) - 1), slow to fast slots; "
+                             "1 = off. Slot heads with --mamba_step_grad. Adds a '_tspread<S>' suffix "
+                             "to run names when not 1 (overrides config)")
     args = parser.parse_args()
 
     # Load all configs
@@ -132,6 +154,9 @@ def parse_configs():
     _yaml_batch = cfg.get("batch_size", 8)
     _yaml_lr = cfg.get("lr", 0.0001)
     _yaml_step_grad = cfg.get("mamba_step_grad", False)
+    # Per head, read before the CLI defaults (None) overwrite the master config.
+    _yaml_bptt = [hc.get("bptt_horizon", 1) for hc in all_cfgs]
+    _yaml_spread = [hc.get("slot_timescale_spread", 1.0) for hc in all_cfgs]
 
     cfg.update(vars(args))
 
@@ -179,16 +204,26 @@ def parse_configs():
     # CLI flag forces every Mamba2 head; otherwise each head follows its own YAML.
     step_grad = [bool(args.mamba_step_grad or hc.get("mamba_step_grad", False))
                  and _uses_mamba2(hc) for hc in all_cfgs]
+    # The CLI value applies to every head (spread: every slot head); else each head's YAML.
+    bptt = [_parse_bptt(args.bptt_horizon if args.bptt_horizon is not None else yb) for yb in _yaml_bptt]
+    is_slot = [hc.get("temporal_model", "lstm") in ("slotssm", "sparse_slotssm") for hc in all_cfgs]
+    spread = [float(args.slot_timescale_spread if args.slot_timescale_spread is not None and sl else ys)
+              for ys, sl in zip(_yaml_spread, is_slot)]
+    cfg.bptt_horizon, cfg.slot_timescale_spread = bptt[0], spread[0]
     cfg._head_names = [
         f"{pathlib.Path(p).stem}_VCL_{cfg.VCL}_NF_{cfg.NF}_{encoder_status}"
         + ("_stepgrad" if sg else "")
-        for p, sg in zip(args.config, step_grad)
+        + (f"_bptt{b}" if b != 1 else "")
+        + (f"_tspread{s:g}" if s != 1.0 else "")
+        for p, sg, b, s in zip(args.config, step_grad, bptt, spread)
     ]
     head_cfgs_flat = []
-    for name, hc, sg in zip(cfg._head_names, all_cfgs, step_grad):
+    for name, hc, sg, b, s in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread):
         entry = dict(hc)
         entry["name"] = name
         entry["mamba_step_grad"] = sg
+        entry["bptt_horizon"] = b
+        entry["slot_timescale_spread"] = s
         head_cfgs_flat.append(entry)
     cfg._head_cfgs_flat = head_cfgs_flat
 
@@ -258,12 +293,17 @@ def _check_step_grad(model, name, ckpt):
 _ARCH_DEFAULTS = {"slot_readout": "pool", "slot_readout_tau": 1.0,
                   "always_active_slots": 0, "slot_carry": 0.0,
                   "cross_attn_sinkhorn_iters": 0, "cross_attn_scale": 1.0,
-                  "slot_self_attn_center": False}
+                  "slot_self_attn_center": False, "slot_timescale_spread": 1.0}
 
 
 def _arch_flags(model, name) -> dict:
     hc = model.head_configs[name]
     return {k: hc.get(k, v) for k, v in _ARCH_DEFAULTS.items()}
+
+
+def _saved_arch_flags(model, name) -> dict:
+    """The flags a checkpoint stores: only those off their defaults, so code that predates a flag still reads it."""
+    return {k: v for k, v in _arch_flags(model, name).items() if v != _ARCH_DEFAULTS[k]}
 
 
 def _check_arch_flags(model, name, ckpt, strict):
@@ -318,7 +358,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   "slot_init_std", *_ARCH_DEFAULTS):
+                   "slot_init_std", "bptt_horizon", *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -340,6 +380,13 @@ def train(cfg, model, traindata_loader, begin_epoch,
             None,
         )
         optimizer[name] = opt
+        if head_cfgs[name].get("bptt_horizon", 1) != 1:
+            why = model.heads[name].window_unsupported()
+            if why and model.heads[name].temporal_type in ("slotssm", "sparse_slotssm", "mamba"):
+                # The per-step path would keep every step's graph but pass no gradient through the Mamba state.
+                raise ValueError(f"[{name}] bptt_horizon > 1 on a Mamba head: {why}")
+            mode = "per-step forward" if why else "parallel window forward"
+            print(f"  [{name}] bptt_horizon={head_cfgs[name]['bptt_horizon']} ({mode})")
 
         # Restore optimizer state when resuming from a checkpoint
         opt_sd = (opt_state_dicts or {}).get(name)
@@ -407,8 +454,14 @@ def train(cfg, model, traindata_loader, begin_epoch,
         if bptt in (None, "window", float("inf"), "full"):
             bptt = n_clip_steps
         bptt = max(int(bptt), 1)
-        if bptt > 1 and any(getattr(m, "mamba_step_grad", False) for m in head.modules()):
-            raise ValueError("mamba_step_grad is one-step truncated BPTT; use bptt_horizon=1")
+        window = bptt > 1 and head.supports_window()
+        if bptt > 1 and not window and any(getattr(m, "mamba_step_grad", False) for m in head.modules()):
+            raise ValueError("bptt_horizon > 1 under mamba_step_grad needs a head with forward_window (Mamba2)")
+        # bptt > 1 keeps every step's graph until the backward: a trained encoder recomputes its activations instead.
+        head._ckpt_encoder = bptt > 1 and enc is None and bool(cfg.get("train_encoder", False))
+        if window:
+            return _run_window_loop(head, video_data, data_info, fb, v_len, head_name, opt, bptt, grad_clip,
+                                    after_first_step, enc)
 
         # Recurrent models keep (h, c) on the autograd graph between clip-steps
         # so backward can unroll through time; detachment happens at chunk
@@ -530,6 +583,75 @@ def train(cfg, model, traindata_loader, begin_epoch,
 
         return total_loss_val, frame_count, slot_diag
 
+    def _run_window_loop(head, video_data, data_info, fb, v_len, head_name, opt, bptt, grad_clip,
+                         after_first_step=None, enc=None):
+        """``bptt_horizon`` > 1 for heads with ``forward_window``.
+
+        Each chunk of ``bptt`` clip-steps is encoded step by step, run through the
+        temporal model in one pass and backpropagated as one summed loss, with the
+        recurrent state carried (detached) into the next chunk.
+        """
+        hcfg = head_cfgs[head_name]
+        if hcfg.get("attn_usage_weight", 0.0) > 0:
+            raise NotImplementedError("attn_usage_weight is not supported with bptt_horizon > 1")
+        toa_batch = data_info[:, 2]
+        tea_batch = data_info[:, 3]
+        video_len_orig = data_info[:, 0]
+        balance_weight = hcfg.get("balance_weight", 0.0)
+        state = None
+        total_loss_val = 0.0
+        loss_hist = []
+        frame_count = 0
+        slot_diag = {}
+        for c0 in range(fb, v_len, bptt):
+            steps = range(c0, min(c0 + bptt, v_len))
+            with autocast_ctx[head_name]:
+                feats = torch.stack([head.encode(video_data[:, :, i - fb:i, :, :],
+                                                 None if enc is None else functools.partial(enc, i))
+                                     for i in steps], dim=1)
+                logits, state = head.forward_window(feats, state)          # [B, T, 2]
+            tmp = getattr(head, "temporal", None)
+            mm = getattr(tmp, "_slot_mass_min", None)
+            if mm is not None and not (isinstance(mm, torch.Tensor) and torch.isnan(mm)):
+                # Inverted-attention usage, as the per-step loop logs it (these are means over the chunk).
+                n = len(steps)
+                slot_diag["mass_min"] = min(slot_diag.get("mass_min", 999.0), float(mm))
+                slot_diag["mass_mean"] = slot_diag.get("mass_mean", 0.0) + n * float(tmp._slot_mass_mean)
+                slot_diag["usage_frac"] = min(slot_diag.get("usage_frac", 999.0), float(tmp._slot_usage_frac))
+                slot_diag["_count"] = slot_diag.get("_count", 0) + n
+                use = getattr(tmp, "_attn_usage", None)
+                if isinstance(use, torch.Tensor):
+                    slot_diag["usage_penalty"] = slot_diag.get("usage_penalty", 0.0) + n * float(use.detach())
+            bal = getattr(tmp, "_balance", None)                           # [T] for sparse heads
+            acc_loss = None
+            for j, i in enumerate(steps):
+                target = gt_cls_target(i, toa_batch, tea_batch).long()
+                flt = i >= video_len_orig
+                target[flt] = -100
+                output = logits[:, j].masked_fill(flt.unsqueeze(1), -100)
+                if hcfg.get("apply_softmax", False):
+                    output = output.softmax(dim=1)
+                loss = criterion[head_name](output, target)
+                if balance_weight > 0 and isinstance(bal, torch.Tensor) and bal.dim() == 1:
+                    loss = loss + balance_weight * bal[j].clamp(min=0)   # the per-step loop adds it only when > 0
+                acc_loss = loss if acc_loss is None else acc_loss + loss
+                loss_hist.append(loss.detach())
+                frame_count += 1
+            if steps[-1] == v_len - 1:
+                # Read before the last backward so it still overlaps the next batch fetch.
+                for v in torch.stack(loss_hist).tolist():
+                    total_loss_val += v
+            opt.zero_grad()
+            acc_loss.backward()
+            if grad_clip is not None:
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in head.parameters() if p.requires_grad], grad_clip)
+            opt.step()
+            if after_first_step is not None:
+                after_first_step()
+                after_first_step = None
+        return total_loss_val, frame_count, slot_diag
+
     # -------------------------------------------------------------------
     # Epoch loop
     # -------------------------------------------------------------------
@@ -645,7 +767,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                         "optimizer_state_dict": optimizer[name].state_dict(),
                         "wandb_run_id": _wandb_run_id,
                         "mamba_step_grad": _head_step_grad(model, name),
-                        "arch_flags": _arch_flags(model, name),
+                        "arch_flags": _saved_arch_flags(model, name),
                     },
                     ckpt_path,
                 )
@@ -693,7 +815,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     "optimizer_state_dict": optimizer[name].state_dict(),
                     "wandb_run_id": _wandb_run_id,
                     "mamba_step_grad": _head_step_grad(model, name),
-                    "arch_flags": _arch_flags(model, name),
+                    "arch_flags": _saved_arch_flags(model, name),
                 },
                 ckpt_path,
             )

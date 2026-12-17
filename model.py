@@ -21,6 +21,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _checkpoint
 
 from vjepa_encoder import VJEPA2Encoder, build_vjepa2_encoder
 from swin_encoder import SwinEncoder, build_swin_encoder
@@ -80,7 +81,7 @@ class MambaCache:
 # one-step truncated BPTT the LSTM gets. Same math, different rounding than the
 # kernel, so a run uses one or the other for both training and evaluation.
 # ---------------------------------------------------------------------------
-def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True):
+def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True, dt_scale=None):
     """One differentiable Mamba2 decoding step (``ngroups == 1``).
 
     u: ``[N, 1, d_model]``; conv_state: ``[N, conv_dim, d_conv]``;
@@ -88,6 +89,7 @@ def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True):
     Returns ``(out [N, 1, d_model], new_conv_state, new_ssm_state)``; the new
     states are still attached to the graph, callers cache detached copies.
     ``detach_state=False`` lets chained steps backprop through time (tests only).
+    ``dt_scale`` ``[N]``: per-row multiplier on dt after the softplus.
     """
     assert m.ngroups == 1, "mamba_step_grad supports Mamba2 with ngroups == 1 only"
     zxbcdt = m.in_proj(u.squeeze(1))
@@ -110,6 +112,8 @@ def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True):
         x, B, C = torch.split(xBC, [m.d_ssm, m.d_state, m.d_state], dim=-1)
         A = -torch.exp(m.A_log.float())                                   # [H]
         dt = F.softplus(dt.float() + m.dt_bias.float())                   # [N, H]
+        if dt_scale is not None:
+            dt = dt * dt_scale.float()[:, None]
         dA = torch.exp(dt * A)                                            # [N, H]
         x = x.reshape(x.shape[0], m.nheads, m.headdim)                    # [N, H, P]
         if detach_state:
@@ -142,16 +146,102 @@ def _mamba2_step_grad(m, u, conv_state, ssm_state, detach_state=True):
             ssm_new.to(ssm_state.dtype))
 
 
-def _mamba2_call_grad(m, u, cache):
+def _mamba2_call_grad(m, u, cache, dt_scale=None):
     """Drop-in for ``m(u, inference_params=cache)`` under ``mamba_step_grad``.
     The first step starts from zero states. The cache entry is replaced, not
     written in place, because this step's graph saved the previous state."""
     kv = cache.key_value_memory_dict.get(m.layer_idx)
     if kv is None:
         kv = m.allocate_inference_cache(u.shape[0], 1)
-    out, conv_new, ssm_new = _mamba2_step_grad(m, u, kv[0], kv[1])
+    out, conv_new, ssm_new = _mamba2_step_grad(m, u, kv[0], kv[1], dt_scale=dt_scale)
     cache.key_value_memory_dict[m.layer_idx] = (conv_new.detach(), ssm_new.detach())
     return out
+
+
+def _segsum(x):
+    """``[..., T]`` -> ``[..., T, T]``: ``out[..., t, s] = x[s+1] + ... + x[t]`` for ``s <= t``, -inf above."""
+    T = x.shape[-1]
+    xx = x[..., None].expand(*x.shape, T)
+    below = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=-1)
+    out = torch.cumsum(xx.masked_fill(~below, 0), dim=-2)
+    return out.masked_fill(~torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device)), float("-inf"))
+
+
+def _mamba2_scan_grad(m, u, conv_state=None, ssm_state=None, dt_scale=None, adv=None):
+    """``T`` chained `_mamba2_step_grad` steps at once, with gradients through all of them.
+
+    Parallel (SSD) form of the same recurrence. u: ``[N, T, d_model]``; zero
+    states when ``conv_state`` / ``ssm_state`` are None. ``adv`` ``[N, T]`` bool:
+    the steps at which a row is stepped; elsewhere its states are left as they
+    are and its output is undefined (inactive sparse slots).
+    Returns ``(out [N, T, d_model], conv_state, ssm_state)``, the states detached.
+    """
+    assert m.ngroups == 1, "mamba_step_grad supports Mamba2 with ngroups == 1 only"
+    N, T, _ = u.shape
+    if conv_state is None:
+        # Zeros as m.allocate_inference_cache gives; no initial ssm_state term.
+        conv_state = u.new_zeros(N, m.conv1d.weight.shape[0], m.d_conv, dtype=m.conv1d.weight.dtype)
+        ssm_state = None
+    zxbcdt = m.in_proj(u)
+    d_mlp = (zxbcdt.shape[-1] - 2 * m.d_ssm - 2 * m.ngroups * m.d_state - m.nheads) // 2
+    z0, x0, z, xBC, dt = torch.split(
+        zxbcdt,
+        [d_mlp, d_mlp, m.d_ssm, m.d_ssm + 2 * m.ngroups * m.d_state, m.nheads],
+        dim=-1)
+    C_dim, d_conv = conv_state.shape[1], conv_state.shape[2]
+    with torch.autocast(device_type=u.device.type, enabled=False):
+        xs = xBC.to(conv_state.dtype).transpose(1, 2)                       # [N, C, T]
+        if adv is None:
+            seq = torch.cat([conv_state, xs], dim=-1)                       # [N, C, d_conv + T]
+            pos = torch.arange(1, T + 1, device=u.device).expand(N, T)
+            n_adv = torch.full((N,), T, device=u.device, dtype=torch.long)
+        else:
+            cnt = adv.long().cumsum(1)                                      # steps taken so far
+            pos, n_adv = cnt, cnt[:, -1]
+            idx = torch.where(adv, cnt + d_conv - 1, torch.full_like(cnt, d_conv + T))
+            seq = torch.cat([conv_state, conv_state.new_zeros(N, C_dim, T + 1)], dim=-1)
+            seq = seq.scatter_add(2, idx[:, None, :].expand(-1, C_dim, -1),
+                                  xs * adv[:, None, :].to(xs.dtype))
+        # Window of step t = the d_conv inputs ending at its own, as in the step's conv_state.
+        seq32, w = seq.float(), m.conv1d.weight.float().squeeze(1)          # w: [C, d_conv]
+        L_out = seq.shape[-1] - d_conv + 1
+        conv_all = sum(w[None, :, j, None] * seq32[:, :, j:j + L_out] for j in range(d_conv))
+        xc = conv_all.gather(2, pos[:, None, :].expand(-1, C_dim, -1))     # [N, C, T]
+        if m.conv1d.bias is not None:
+            xc = xc + m.conv1d.bias.float()[None, :, None]
+        xc = m.act(xc).transpose(1, 2)                                      # [N, T, C]
+        x, B, C = torch.split(xc, [m.d_ssm, m.d_state, m.d_state], dim=-1)
+        A = -torch.exp(m.A_log.float())                                     # [H]
+        dt = F.softplus(dt.float() + m.dt_bias.float())                     # [N, T, H]
+        if dt_scale is not None:
+            dt = dt * dt_scale.float()[:, None, None]
+        if adv is not None:
+            dt = dt * adv[..., None].to(dt.dtype)                           # no decay, no input
+        x = x.reshape(N, T, m.nheads, m.headdim)                            # [N, T, H, P]
+        dtA = (dt * A).transpose(1, 2)                                      # [N, H, T]
+        L = torch.exp(_segsum(dtA))                                         # [N, H, T, S]
+        y = torch.einsum("nhts,nshp->nthp", L * torch.einsum("ntk,nsk->nts", C, B)[:, None],
+                         x * dt[..., None])                                 # [N, T, H, P]
+        if ssm_state is not None:
+            y = y + (torch.exp(torch.cumsum(dtA, dim=-1)).transpose(1, 2)[..., None]
+                     * torch.einsum("nhpk,ntk->nthp", ssm_state.float(), C))
+        D = m.D.float()
+        y = y + (D.reshape(m.nheads, m.headdim) if m.D_has_hdim else D[:, None]) * x
+        y = y.reshape(N, T, m.d_ssm)
+        with torch.no_grad():
+            conv_new = seq.gather(2, (n_adv[:, None] + torch.arange(d_conv, device=u.device))[:, None, :]
+                                  .expand(-1, C_dim, -1))
+            ssm_new = torch.einsum("nhs,nshp,nsk->nhpk", L[:, :, -1] * dt.transpose(1, 2), x, B)
+            if ssm_state is not None:
+                ssm_new = ssm_new + torch.exp(dtA.sum(-1))[..., None, None] * ssm_state.float()
+    if m.rmsnorm:
+        y = m.norm(y.reshape(N * T, -1), z.reshape(N * T, -1)).reshape(N, T, -1)
+    else:
+        y = y * m.act(z)
+    if d_mlp > 0:
+        y = torch.cat([F.silu(z0) * x0, y], dim=-1)
+    out = m.out_proj(y)
+    return out, conv_new.to(conv_state.dtype), ssm_new.detach()
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +743,22 @@ class MambaTemporalModel(nn.Module):
         cache.seqlen_offset += 1
         return h.squeeze(1), cache
 
+    def forward_window(self, x, cache: MambaCache | None = None):
+        """``T`` frames at once: x ``[B, T, D]``; same function as ``T`` calls of
+        ``forward`` under ``mamba_step_grad``, differentiable across the frames."""
+        if self.mamba_version != "mamba2" or not self.mamba_step_grad:
+            raise ValueError("forward_window needs Mamba2 with mamba_step_grad")
+        if cache is None:
+            cache = MambaCache()
+        h = x
+        for blk, norm in zip(self.blocks, self.norms):
+            kv = cache.key_value_memory_dict.get(blk.layer_idx)
+            out, conv1, ssm1 = _mamba2_scan_grad(blk, norm(h), *(kv if kv is not None else (None, None)))
+            cache.key_value_memory_dict[blk.layer_idx] = (conv1, ssm1)
+            h = out + h
+        cache.seqlen_offset += x.shape[1]
+        return h, cache
+
 
 # ===========================================================================
 # SlotSSM — follows the reference repo (NeurIPS 2024) block-for-block.
@@ -811,6 +917,9 @@ class SlotSSMBlock(nn.Module):
         # Subtract the across-slot mean of the slot self-attention update (over
         # the active slots when sparse), so it cannot add the same vector to all.
         slot_self_attn_center: bool = False,
+        # Slot k's Mamba dt is multiplied by spread ** (2k / (K-1) - 1): slots run
+        # from slow (1/spread) to fast (spread). 1.0 = off. Needs mamba_step_grad.
+        slot_timescale_spread: float = 1.0,
     ):
         super().__init__()
         _require_mamba()
@@ -830,6 +939,18 @@ class SlotSSMBlock(nn.Module):
         self.slot_self_attn_center = bool(slot_self_attn_center)
         if self.slot_self_attn_center and top_k is not None and top_k < 2:
             raise ValueError("slot_self_attn_center needs top_k >= 2 (one active slot would get a zero update)")
+        if not slot_timescale_spread >= 1.0:
+            raise ValueError(f"slot_timescale_spread must be >= 1, got {slot_timescale_spread}")
+        if slot_timescale_spread != 1.0 and self.always_active:
+            # The always-written slots 0..n-1 would get the slowest band.
+            raise ValueError("slot_timescale_spread with always_active slots is not supported")
+        # Saved in checkpoints when on, so a model built without the bands cannot load them silently.
+        self.register_buffer(
+            "slot_dt_scale",
+            (torch.tensor(float(slot_timescale_spread), dtype=torch.float64)
+             ** torch.linspace(-1.0, 1.0, num_slots, dtype=torch.float64)).float()
+            if slot_timescale_spread != 1.0 else None,
+            persistent=slot_timescale_spread != 1.0)
         self.use_inverted_attention = use_inverted_attention
         # Multiplies the cross-attention logits before the softmax. 1.0 is
         # neutral. Applies to BOTH the dense and sparse paths, because the
@@ -1250,8 +1371,14 @@ class SlotSSMBlock(nn.Module):
         x = self._slot_modulate(self.time_mixer_norm(slots)).reshape(
             -1, 1, slots.shape[-1])
         if self.mamba_step_grad:
-            return _mamba2_call_grad(self.mamba, x, cache).reshape_as(slots)
+            return _mamba2_call_grad(self.mamba, x, cache, self._rows_dt_scale(slots.shape[0])).reshape_as(slots)
         return self.mamba(x, inference_params=cache).reshape_as(slots)
+
+    def _rows_dt_scale(self, B, idx=None):
+        """Per-row dt multipliers for Mamba rows laid out (b, k), or for the slots ``idx`` ``[B, n]``."""
+        if self.slot_dt_scale is None:
+            return None
+        return self.slot_dt_scale.repeat(B) if idx is None else self.slot_dt_scale[idx].reshape(-1)
 
     def _mamba_step_sparse(self, slots, active_flat, cache):
         """Run Mamba only on active slots.
@@ -1574,7 +1701,7 @@ class SlotSSMBlock(nn.Module):
             slots = slots + cross_out * mask_3d
             x_all = self._slot_modulate(self.time_mixer_norm(slots)).reshape(-1, 1, D)
             if self.mamba_step_grad:
-                full_out = _mamba2_call_grad(self.mamba, x_all, cache).reshape(B, K, D)
+                full_out = _mamba2_call_grad(self.mamba, x_all, cache, self._rows_dt_scale(B)).reshape(B, K, D)
             else:
                 full_out = self.mamba(x_all, inference_params=cache).reshape(B, K, D)
             slots = slots + full_out * mask_3d
@@ -1632,7 +1759,7 @@ class SlotSSMBlock(nn.Module):
                 self.time_mixer_norm(slots + cross_out)).reshape(-1, 1, D)
             if self.mamba_step_grad:
                 out_all, c_new, s_new = _mamba2_step_grad(
-                    self.mamba, x_all, kv[0], kv[1])
+                    self.mamba, x_all, kv[0], kv[1], dt_scale=self._rows_dt_scale(B))
                 cache.key_value_memory_dict[layer_idx] = (c_new.detach(),
                                                           s_new.detach())
             else:
@@ -1644,7 +1771,8 @@ class SlotSSMBlock(nn.Module):
             if self.mamba_step_grad:
                 # conv_active / ssm_active are copies, so the scatter is safe.
                 out_active, conv_new, ssm_new = _mamba2_step_grad(
-                    self.mamba, x_compact, conv_active, ssm_active)
+                    self.mamba, x_compact, conv_active, ssm_active,
+                    dt_scale=self._rows_dt_scale(B, active_idx))
                 kv[0][idx_flat] = conv_new.detach()
                 kv[1][idx_flat] = ssm_new.detach()
             else:
@@ -1767,6 +1895,139 @@ class SlotSSMBlock(nn.Module):
             self._diag_slot_sim.append(self._sim_triple(slots, hard.bool()))
         return slots
 
+    # ------------------------------------------------------------------
+    def window_unsupported(self):
+        """Why ``forward_window`` cannot reproduce this block's per-frame forward, or None."""
+        if not self.mamba_step_grad:
+            return "needs mamba_step_grad"
+        if self.legacy_stale_kv or self.legacy_shared_cache:
+            return "legacy modes"
+        if self.slot_state_decay:
+            return "slot_state_decay"
+        if self.state_gate is not None or self.recency_lambda > 0:
+            return "gate_reads_state / recency (sequential per-frame state)"
+        if getattr(self.cross_attn, "slot_bias", None) is not None:
+            return "slot_bias_gamma (in-place per-frame update)"
+        return None
+
+    def forward_window(self, slots, ref_raw, cache: MambaCache):
+        """``T`` frames at once: slots ``[B, T, K, D]``, ref_raw ``[B, T, N, Din]``.
+
+        The same function as ``T`` calls of ``forward`` under ``mamba_step_grad``,
+        with the Mamba recurrence differentiable across the ``T`` frames.
+        """
+        why = self.window_unsupported()
+        if why or self._diag_enabled or self._route_override is not None or self._content_mode is not None:
+            raise NotImplementedError(f"forward_window: {why or 'diagnostics / routing or content interventions'}")
+        B, T, K, D = slots.shape
+        BT = B * T
+        s = slots.reshape(BT, K, D)
+        cross = self._cross_attn(s, ref_raw.reshape(BT, *ref_raw.shape[2:]))
+        layer_idx = self.mamba.layer_idx
+        kv = cache.key_value_memory_dict.get(layer_idx)
+        conv0, ssm0 = (None, None) if kv is None else kv
+
+        def to_rows(t):        # [B*T, K, X] -> [B*K, T, X]: Mamba rows (b, k)
+            return t.reshape(B, T, K, -1).transpose(1, 2).reshape(B * K, T, -1)
+
+        def to_frames(t):      # [B*K, T, X] -> [B*T, K, X]
+            return t.reshape(B, K, T, -1).transpose(1, 2).reshape(BT, K, -1)
+
+        if self.top_k is None:
+            s = s + cross
+            x = self._slot_modulate(self.time_mixer_norm(s))
+            out, conv1, ssm1 = _mamba2_scan_grad(self.mamba, to_rows(x), conv0, ssm0, self._rows_dt_scale(B))
+            cache.key_value_memory_dict[layer_idx] = (conv1, ssm1)
+            s = s + to_frames(out)
+            s = s + self._self_attn_all(s)
+            return s.reshape(B, T, K, D)
+
+        # --- Sparse: per-frame gate, as in forward ---
+        first = kv is None
+        gate_scores = self.gate(s + cross).squeeze(-1)                       # [BT, K]
+        p = gate_scores.softmax(dim=-1)
+        biased = gate_scores
+        if self.training and self.gumbel_sigma > 0:
+            u = torch.rand_like(biased).clamp_min(1e-20)
+            biased = biased + self.gumbel_sigma * (-torch.log(-torch.log(u)))
+        if self.always_active:
+            n = self.always_active
+            biased = torch.cat([torch.full_like(biased[:, :n], float("inf")), biased[:, n:]], dim=1)
+        active_idx = biased.topk(self.top_k, dim=1).indices                 # [BT, top_k]
+        ent = -(p * (p + 1e-9).log()).sum(dim=-1).reshape(B, T).mean(dim=0)  # [T]
+        rnd = None
+        if self.training and self.eps_random > 0:
+            # One CPU torch.rand(1) per frame, as forward makes per step: the CPU RNG, and so the
+            # next epoch's data order, ends where the per-step path leaves it.
+            rnd = torch.tensor([torch.rand(1).item() < self.eps_random for _ in range(T)], device=slots.device)
+            r = torch.rand(BT, K, device=slots.device)
+            if self.always_active:
+                r[:, :self.always_active] = 2.0
+            rows = rnd.repeat(B)[:, None]                                    # row b*T + t -> frame t
+            active_idx = torch.where(rows, r.topk(self.top_k, dim=1).indices, active_idx)
+            ent = torch.where(rnd, torch.full_like(ent, math.log(K)), ent)
+        self._gate_entropy = ent.mean().detach()
+        with torch.no_grad():
+            hard = torch.zeros_like(p).scatter_(1, active_idx, 1.0)
+        if self.balance_weight > 0 and self.top_k < K:
+            f = hard.reshape(B, T, K).mean(dim=0)
+            bal = (K * (f * p.reshape(B, T, K).mean(dim=0)).sum(dim=-1) - self.top_k) / (K - self.top_k)
+            if rnd is not None:
+                bal = torch.where(rnd, torch.zeros_like(bal), bal)
+            self._gate_balance = bal                                         # [T], one per frame
+        else:
+            self._gate_balance = gate_scores.new_zeros(T)
+        mask_ste = hard + p - p.detach()                                     # [BT, K]
+
+        # Mamba input: the first frame of a fresh state writes cross * mask, later ones plain cross.
+        cross_in = cross
+        if first:
+            c4 = cross.reshape(B, T, K, D)
+            c0 = c4[:, :1] * mask_ste.reshape(B, T, K, 1)[:, :1]
+            cross_in = torch.cat([c0, c4[:, 1:]], dim=1).reshape(BT, K, D)
+        x = self._slot_modulate(self.time_mixer_norm(s + cross_in))
+        adv = to_rows(hard.unsqueeze(-1)).squeeze(-1).bool()                  # [B*K, T]
+        if first:
+            adv[:, 0] = True                                                 # the first step advances every slot
+        out, conv1, ssm1 = _mamba2_scan_grad(self.mamba, to_rows(x), conv0, ssm0, self._rows_dt_scale(B), adv)
+        cache.key_value_memory_dict[layer_idx] = (conv1, ssm1)
+        mo = to_frames(out)
+
+        def frames(t, sl):
+            return t.reshape(B, T, *t.shape[1:])[:, sl].reshape(-1, *t.shape[1:])
+
+        def first_frame(s_, cross_, mo_, idx_, ms_):
+            m3 = ms_.unsqueeze(-1)
+            s1 = s_ + cross_ * m3
+            s1 = s1 + mo_ * m3
+            M = s_.shape[0]
+            active_flat = (idx_.sort(dim=1).values
+                           + torch.arange(M, device=s_.device).unsqueeze(1) * K).reshape(-1)
+            return s1 + self._self_attn_sparse(s1, active_flat)
+
+        def later_frames(s_, cross_, mo_, idx_, ms_):
+            bi = torch.arange(s_.shape[0], device=s_.device).unsqueeze(1)
+            prev = s_[bi, idx_]
+            comp = prev + cross_[bi, idx_]
+            comp = comp + mo_[bi, idx_]
+            kv_src = torch.index_put(s_, (bi, idx_), comp)
+            full_kv = self.space_attn_norm(kv_src)
+            sa = self.self_attn(self.space_attn_norm(comp), full_kv, full_kv)[0]
+            if self.slot_self_attn_center:
+                sa = sa - sa.mean(dim=1, keepdim=True)
+            comp = comp + sa
+            w_ste = ms_.gather(1, idx_).unsqueeze(-1)
+            return torch.index_put(s_, (bi, idx_), prev + (comp - prev) * w_ste)
+
+        args = (s, cross, mo, active_idx, mask_ste)
+        if not first:
+            return later_frames(*args).reshape(B, T, K, D)
+        f0 = first_frame(*(frames(a, slice(0, 1)) for a in args)).reshape(B, 1, K, D)
+        if T == 1:
+            return f0
+        rest = later_frames(*(frames(a, slice(1, None)) for a in args)).reshape(B, T - 1, K, D)
+        return torch.cat([f0, rest], dim=1)
+
 
 class SlotSSMTemporalModel(nn.Module):
     """
@@ -1814,6 +2075,8 @@ class SlotSSMTemporalModel(nn.Module):
         slot_self_attn_center: bool = False,
         # Std of slots_init at construction. Same random draws, only rescaled.
         slot_init_std: float = 0.02,
+        # Per-slot Mamba timescale bands (see SlotSSMBlock). 1.0 = off.
+        slot_timescale_spread: float = 1.0,
     ):
         super().__init__()
         _require_mamba()
@@ -1869,6 +2132,7 @@ class SlotSSMTemporalModel(nn.Module):
                 cross_attn_sinkhorn_iters=cross_attn_sinkhorn_iters,
                 cross_attn_scale=cross_attn_scale,
                 slot_self_attn_center=slot_self_attn_center,
+                slot_timescale_spread=slot_timescale_spread,
             )
             for i in range(num_blocks)
         ])
@@ -2037,6 +2301,43 @@ class SlotSSMTemporalModel(nn.Module):
         cache.seqlen_offset += 1
         return slots, cache                                          # [B, K, D]
 
+    def window_unsupported(self):
+        """Why ``forward_window`` cannot reproduce the per-frame forward, or None."""
+        if self.slot_carry:
+            return "slot_carry"
+        return next((w for w in (blk.window_unsupported() for blk in self.blocks) if w), None)
+
+    def forward_window(self, patches, cache: MambaCache | None = None):
+        """``T`` frames at once: patches ``[B, T, N, Din]`` -> slots ``[B, T, K, D]``.
+
+        Same function as ``T`` calls of ``forward``; gradients flow through the
+        Mamba state across the frames. The returned cache holds detached states.
+        """
+        why = self.window_unsupported()
+        if why:
+            raise NotImplementedError(f"forward_window: {why}")
+        if cache is None:
+            cache = MambaCache()
+        B, T = patches.shape[:2]
+        slots = self.slots_init.unsqueeze(1).expand(B, T, -1, -1)
+        ent = 0.0
+        bal = 0.0
+        usage = torch.tensor(0.0)
+        for blk in self.blocks:
+            slots = blk.forward_window(slots, patches, cache)
+            if blk.top_k is not None:
+                ent = ent + blk._gate_entropy
+                bal = bal + blk._gate_balance
+            usage = usage + blk._attn_usage
+        self._entropy = ent
+        self._balance = bal
+        self._attn_usage = usage
+        self._slot_mass_min = min(blk._slot_mass_min for blk in self.blocks)
+        self._slot_mass_mean = (sum(blk._slot_mass_mean for blk in self.blocks) / len(self.blocks))
+        self._slot_usage_frac = min(blk._slot_usage_frac for blk in self.blocks)
+        cache.seqlen_offset += T
+        return slots, cache                                          # [B, T, K, D]
+
 
 # ===========================================================================
 # Main model
@@ -2119,6 +2420,8 @@ class ClsVJEPA(nn.Module):
         slot_self_attn_center: bool = False,
         # Std of slots_init at construction (see SlotSSMTemporalModel).
         slot_init_std: float = 0.02,
+        # Per-slot Mamba timescale bands (see SlotSSMBlock). 1.0 = off.
+        slot_timescale_spread: float = 1.0,
         train_encoder: bool = False,
         # Differentiable Mamba2 step (see `_mamba2_step_grad`); Mamba2 heads only.
         mamba_step_grad: bool = False,
@@ -2133,6 +2436,8 @@ class ClsVJEPA(nn.Module):
         super().__init__()
         self.temporal_type = temporal_model
         self.train_encoder = train_encoder
+        # Recompute encoder activations in backward (set by the training loop for bptt > 1).
+        self._ckpt_encoder = False
 
         _init_rng = torch.get_rng_state()
         _init_cuda_rng = (torch.cuda.get_rng_state_all()
@@ -2220,9 +2525,12 @@ class ClsVJEPA(nn.Module):
                 cross_attn_scale=cross_attn_scale,
                 slot_self_attn_center=slot_self_attn_center,
                 slot_init_std=slot_init_std,
+                slot_timescale_spread=slot_timescale_spread,
             )
             self._set_mamba_step_grad(mamba_step_grad, self.temporal.blocks,
                                       lambda b: b.mamba)
+            if slot_timescale_spread != 1.0 and not mamba_step_grad:
+                raise ValueError("slot_timescale_spread needs mamba_step_grad")
             if slot_readout not in ('pool', 'slot_lse'):
                 raise ValueError(f"slot_readout must be 'pool' or 'slot_lse', got {slot_readout!r}")
             if not slot_readout_tau > 0:
@@ -2491,50 +2799,92 @@ class ClsVJEPA(nn.Module):
                 x = m(x)
         return x[..., 1] - x[..., 0]
 
-    def forward(self, x, state=None, enc_out=None):
-        """``enc_out``: zero-argument callable giving ``self.encoder(x, return_patches=True)``, shared across heads.
+    def _run_encoder(self, x, **kw):
+        """``self.encoder(x, **kw)``; under ``_ckpt_encoder`` a trained encoder keeps no activations."""
+        if self._ckpt_encoder and self.train_encoder and torch.is_grad_enabled():
+            return _checkpoint(self.encoder, x, use_reentrant=False, **kw)
+        return self.encoder(x, **kw)
 
-        Called where the encoder would run, so only this forward holds the tensor; it is read-only.
+    def encode(self, x, enc_out=None):
+        """Per-clip-step input of the temporal model.
+
+        ``enc_out``: zero-argument callable giving ``self.encoder(x, return_patches=True)``, shared across heads.
         """
         if self._slot_based:
-            patches = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, embed_dim]
+            patches = self._run_encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, embed_dim]
             if self._use_spatial_grid:
                 patches = self._spatial_pool_tokens(patches, self._vjepa_n_temp)
-            slots, new_state = self.temporal(patches, state)  # [B, K, D]
-            if self.slot_readout == 'slot_lse':
-                scores = self.pool_scores(slots)                # [B, K]
-                self._last_pool_attn = scores.softmax(dim=-1).detach()
-                tau = self.slot_readout_tau
-                z = tau * torch.logsumexp(scores.float().log_softmax(dim=-1)
-                                          + self.slot_margins(slots).float() / tau, dim=-1)
-                return torch.stack([torch.zeros_like(z), z], dim=-1), new_state
-            # Learned attention-pool over slots. See __init__ for why 'dot'
-            # measures as an arithmetic mean and 'attn' is the fix.
-            attn = self.pool_scores(slots).softmax(dim=-1)     # [B, K]
-            # Kept for diagnostics, like MultiHeadAttention._last_attn: the pool
-            # weights are the only way to see WHICH slots reach the classifier.
-            self._last_pool_attn = attn.detach()
-            pooled = (attn.unsqueeze(-1) * slots).sum(dim=1)   # [B, D]
-            return self.classifier(pooled), new_state
-
+            return patches
         if self._keep_patches:
-            x = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, D]
+            x = self._run_encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, D]
             x = self._spatial_pool_tokens(x, self._vjepa_n_temp).reshape(x.shape[0], -1)
         elif self._is_swin:
-            x = self.encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, 36, embed_dim]
+            x = self._run_encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, 36, embed_dim]
             x = x.transpose(1, 2).flatten(1)                   # [B, C*36]  (spatial-fast → MOVAD-compatible order)
         elif enc_out is None:
-            x = self.encoder(x)                                # [B, embed_dim]
+            x = self._run_encoder(x)                           # [B, embed_dim]
         else:
             x = self.encoder.pool_tokens(enc_out())            # same pooling as self.encoder(x)
         x = self.bn(x)
         x = F.relu(self.lin1(x))
-        x = self.drop(x)
-        x, new_state = self.temporal(x, state)
+        return self.drop(x)
+
+    def _slot_logits(self, slots):
+        if self.slot_readout == 'slot_lse':
+            scores = self.pool_scores(slots)                # [B, K]
+            self._last_pool_attn = scores.softmax(dim=-1).detach()
+            tau = self.slot_readout_tau
+            z = tau * torch.logsumexp(scores.float().log_softmax(dim=-1)
+                                      + self.slot_margins(slots).float() / tau, dim=-1)
+            return torch.stack([torch.zeros_like(z), z], dim=-1)
+        # Learned attention-pool over slots. See __init__ for why 'dot'
+        # measures as an arithmetic mean and 'attn' is the fix.
+        attn = self.pool_scores(slots).softmax(dim=-1)     # [B, K]
+        # Kept for diagnostics, like MultiHeadAttention._last_attn: the pool
+        # weights are the only way to see WHICH slots reach the classifier.
+        self._last_pool_attn = attn.detach()
+        pooled = (attn.unsqueeze(-1) * slots).sum(dim=1)   # [B, D]
+        return self.classifier(pooled)
+
+    def _head_logits(self, x):
         x = F.relu(self.lin2(x))
         x = self.drop(x)
-        x = self.lin3(x)
-        return x, new_state
+        return self.lin3(x)
+
+    def forward(self, x, state=None, enc_out=None):
+        """One clip-step. ``enc_out``: see ``encode``; only this forward holds the tensor, read-only."""
+        feats = self.encode(x, enc_out)
+        if self._slot_based:
+            slots, new_state = self.temporal(feats, state)  # [B, K, D]
+            return self._slot_logits(slots), new_state
+        x, new_state = self.temporal(feats, state)
+        return self._head_logits(x), new_state
+
+    def window_unsupported(self):
+        """None if ``forward_window`` can train this head through time, else why not."""
+        if self._slot_based:
+            return self.temporal.window_unsupported()
+        if isinstance(self.temporal, MambaTemporalModel):
+            if self.temporal.mamba_version != "mamba2" or not self.temporal.mamba_step_grad:
+                return "needs Mamba2 with mamba_step_grad"
+            return None
+        return "no window forward for this temporal model"
+
+    def supports_window(self) -> bool:
+        return self.window_unsupported() is None
+
+    def forward_window(self, feats, state=None):
+        """``T`` consecutive clip-steps at once: ``feats`` ``[B, T, ...]`` from ``encode``.
+
+        Returns logits ``[B, T, 2]`` and the state after the last step; gradients
+        flow through the recurrent state across the ``T`` steps.
+        """
+        B, T = feats.shape[:2]
+        if self._slot_based:
+            slots, new_state = self.temporal.forward_window(feats, state)  # [B, T, K, D]
+            return self._slot_logits(slots.reshape(B * T, *slots.shape[2:])).reshape(B, T, -1), new_state
+        x, new_state = self.temporal.forward_window(feats, state)
+        return self._head_logits(x), new_state
 
 
 # ===========================================================================
@@ -2675,6 +3025,7 @@ class MultiHeadVJEPA(nn.Module):
                 cross_attn_scale=head_cfg.get("cross_attn_scale", 1.0),
                 slot_self_attn_center=head_cfg.get("slot_self_attn_center", False),
                 slot_init_std=head_cfg.get("slot_init_std", 0.02),
+                slot_timescale_spread=head_cfg.get("slot_timescale_spread", 1.0),
                 train_encoder=train_encoder,
                 mamba_step_grad=bool(head_cfg.get("mamba_step_grad", False)),
                 vjepa_spatial_grid=head_cfg.get("vjepa_spatial_grid", None),
@@ -2781,6 +3132,7 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         cross_attn_scale=cfg.get("cross_attn_scale", 1.0),
         slot_self_attn_center=cfg.get("slot_self_attn_center", False),
         slot_init_std=cfg.get("slot_init_std", 0.02),
+        slot_timescale_spread=cfg.get("slot_timescale_spread", 1.0),
         train_encoder=cfg.get("train_encoder", False),
         mamba_step_grad=cfg.get("mamba_step_grad", False),
         vjepa_spatial_grid=cfg.get("vjepa_spatial_grid", None),
