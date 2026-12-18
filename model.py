@@ -2458,6 +2458,7 @@ class ClsVJEPA(nn.Module):
         # V-JEPA spatial-grid mode: keep patch tokens, pool spatially (like Swin).
         # Applies to ALL temporal models — it's an encoder-postprocessing step.
         # e.g. vjepa_spatial_grid=[6, 6] pools 24×24×2 → 6×6×1 = 36 grid cells.
+        # A grid equal to the patch grid ([24, 24]) keeps every patch, without a pooling layer.
         self._tubelet_size = tubelet_size
         self._vjepa_n_temp = num_frames // tubelet_size
 
@@ -2472,17 +2473,27 @@ class ClsVJEPA(nn.Module):
             # Learned spatial downsampling via depthwise Conv2d.  The temporal
             # dimension is always 1 (averaged upstream in _spatial_pool_tokens),
             # so 3D convolution is unnecessary.
-            self.vjepa_spatial_pool = nn.Conv2d(
-                embed_dim, embed_dim,
-                kernel_size=(n_spat // vjepa_spatial_grid[0],
-                             n_spat // vjepa_spatial_grid[1]),
-                stride=(n_spat // vjepa_spatial_grid[0],
-                        n_spat // vjepa_spatial_grid[1]),
-                groups=embed_dim,   # depthwise: each channel learns its own filter
-                bias=False,
-            )
+            # Grid = patch grid: keep every patch (only the temporal average remains).
+            no_pool = tuple(vjepa_spatial_grid) == (n_spat, n_spat)
+            if no_pool:
+                # Created and thrown away: it uses up the same random numbers as the
+                # 6x6 pooling conv, so every layer built after it gets the same init.
+                nn.Conv2d(embed_dim, embed_dim, max(n_spat // 6, 1), groups=embed_dim, bias=False)
+                self.vjepa_spatial_pool = None
+            else:
+                self.vjepa_spatial_pool = nn.Conv2d(
+                    embed_dim, embed_dim,
+                    kernel_size=(n_spat // vjepa_spatial_grid[0],
+                                 n_spat // vjepa_spatial_grid[1]),
+                    stride=(n_spat // vjepa_spatial_grid[0],
+                            n_spat // vjepa_spatial_grid[1]),
+                    groups=embed_dim,   # depthwise: each channel learns its own filter
+                    bias=False,
+                )
 
-            if verbose:
+            if verbose and no_pool:
+                print(f"[ClsVJEPA] no spatial pooling: {n_spat}×{n_spat} = {self._grid_size} patches × {embed_dim}D")
+            elif verbose:
                 k_h = n_spat // vjepa_spatial_grid[0]
                 k_w = n_spat // vjepa_spatial_grid[1]
                 print(
@@ -2758,6 +2769,11 @@ class ClsVJEPA(nn.Module):
         h = int((N / t) ** 0.5)
         # Temporal average (lossless — see docstring), then feed as NCHW to Conv2d.
         x = x.reshape(B, t, h, h, D).mean(dim=1)                # [B, H, W, D]
+        if self.vjepa_spatial_pool is None:
+            x = x.flatten(1, 2)                                  # no pooling: [B, H*W, D]
+            # Autocast dtype (bf16), like the conv's output.
+            dev = x.device.type
+            return x.to(torch.get_autocast_dtype(dev)) if torch.is_autocast_enabled(dev) else x
         x = x.permute(0, 3, 1, 2)                                # [B, D, H, W]
         x = self.vjepa_spatial_pool(x)                            # [B, D, h, w]  (learned spatial)
         x = x.flatten(2).transpose(1, 2)                         # [B, grid_size, D]
