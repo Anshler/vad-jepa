@@ -1,4 +1,7 @@
-"""Training-only job for slot models: predict from the slots how the image cells change a few frames ahead.
+"""Training-only job for slot models: predict the image cells a few frames ahead from the slots.
+
+Goal "change": how the plain mean patch of every 6x6 cell changes. Goal "grid": the whole grid the slots read
+(same encoder and pooling), as it will be.
 
 The predictor lives outside the head, so checkpoints' model weights and inference are those of the plain model.
 """
@@ -19,25 +22,25 @@ def cell_means(patches, n_temp):
 
 
 class SlotPredictor(nn.Module):
-    def __init__(self, slot_dim, out_dim, device, seed):
+    def __init__(self, slot_dim, out_dim, device, seed, cells=GRID ** 2):
         super().__init__()
         from model import _sincos_2d_pos_embed
 
         # Own random stream: the model's init and the data order stay those of a run without it.
         with torch.random.fork_rng():
             torch.manual_seed(seed)
-            self.register_buffer("pos", _sincos_2d_pos_embed(GRID ** 2, slot_dim, "cpu", torch.float32), persistent=False)
+            self.register_buffer("pos", _sincos_2d_pos_embed(cells, slot_dim, "cpu", torch.float32), persistent=False)
             self.norm_q, self.norm_s = nn.LayerNorm(slot_dim), nn.LayerNorm(slot_dim)
             self.attn = nn.MultiheadAttention(slot_dim, 8, batch_first=True)
             self.mlp = nn.Sequential(nn.LayerNorm(slot_dim), nn.Linear(slot_dim, 2 * slot_dim), nn.GELU(),
                                      nn.Linear(2 * slot_dim, out_dim))
-        # Start at "nothing changes", so the first steps do not push on the slots.
+        # Start at "nothing changes" / "every cell is average", so the first steps do not push on the slots.
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
         self.to(device)
 
     def forward(self, slots):
-        """``[M, K, slot_dim]`` -> predicted change of every cell ``[M, GRID**2, out_dim]``."""
+        """``[M, K, slot_dim]`` -> one output per cell ``[M, cells, out_dim]``."""
         q, s = self.norm_q(self.pos.expand(len(slots), -1, -1)), self.norm_s(slots)
         return self.mlp(q + self.attn(q, s, s, need_weights=False)[0])
 
@@ -53,3 +56,20 @@ class SlotPredictor(nn.Module):
         err, ref = ((pred - target) ** 2).mean(dim=(2, 3)), (target ** 2).mean(dim=(2, 3))
         ref = ((ref * ok).sum() / ok.sum().clamp_min(1)).clamp_min(1e-6)
         return ((err * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).sum() / ref
+
+    def grid_loss(self, slots, grid, valid):
+        """Squared error relative to predicting the batch's average cell everywhere (= 1), summed over the steps.
+
+        grid ``[B, T, N, E]``: what the slots read (the goal gets no gradient). Also returns two signs of a grid that
+        is made easy: its variance (towards 0: bland) and the error of copying the current grid (towards 0: static).
+        """
+        c = F.layer_norm(grid.detach().float(), grid.shape[-1:])
+        g = c[:, AHEAD:]
+        ok = valid[:, AHEAD:].float()
+        n = ok.sum().clamp_min(1)
+        mean = (g.mean(dim=2) * ok[..., None]).sum(dim=(0, 1)) / n
+        var = (((g - mean) ** 2).mean(dim=(2, 3)) * ok).sum() / n
+        copy = (((g - c[:, :-AHEAD]) ** 2).mean(dim=(2, 3)) * ok).sum() / n / var.clamp_min(1e-6)
+        pred = self(slots[:, :-AHEAD].flatten(0, 1)).float().view_as(g) + mean
+        err = ((pred - g) ** 2).mean(dim=(2, 3))
+        return ((err * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).sum() / var.clamp_min(1e-6), var, copy

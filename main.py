@@ -137,6 +137,9 @@ def parse_configs():
                         help="Slot heads with --bptt_horizon > 1 also learn to predict how the 6x6 image cells change "
                              "4 clip-steps ahead (training only, slot_pred.py); weight of that loss, 0 = off. "
                              "Adds a '_pred<W>' suffix to run names when not 0 (overrides config)")
+    parser.add_argument("--slot_pred_goal", choices=["change", "grid"], default=None,
+                        help="What --slot_pred_weight predicts: 'change' of the 6x6 cells (default) or the whole 'grid' "
+                             "the slots read, 4 clip-steps ahead ('_predgrid<W>' suffix) (overrides config)")
     parser.add_argument("--train_zoom", type=float, default=None,
                         help="Training clips are random crops of this..1 of the frame's width and height (e.g. 0.6), "
                              "one crop per clip; 1 = off. Adds a '_zoom<Z>' suffix to run names, 0.6 -> 0p6 (overrides config)")
@@ -170,6 +173,7 @@ def parse_configs():
     _yaml_bptt = [hc.get("bptt_horizon", 1) for hc in all_cfgs]
     _yaml_spread = [hc.get("slot_timescale_spread", 1.0) for hc in all_cfgs]
     _yaml_pred = [hc.get("slot_pred_weight", 0.0) for hc in all_cfgs]
+    _yaml_goal = [hc.get("slot_pred_goal", "change") for hc in all_cfgs]
     _yaml_hide = [hc.get("cell_hide", 0.0) for hc in all_cfgs]
     _yaml_zoom = cfg.get("train_zoom", 1.0)
 
@@ -226,33 +230,36 @@ def parse_configs():
               for ys, sl in zip(_yaml_spread, is_slot)]
     pred_w = [float(args.slot_pred_weight if args.slot_pred_weight is not None and sl else yp)
               for yp, sl in zip(_yaml_pred, is_slot)]
+    goal = [args.slot_pred_goal or yg for yg in _yaml_goal]
     hide = [float(args.cell_hide if args.cell_hide is not None and sl else yh) for yh, sl in zip(_yaml_hide, is_slot)]
     cfg.train_zoom = float(args.train_zoom if args.train_zoom is not None else _yaml_zoom)   # one loader for all heads
     if not 0 < cfg.train_zoom <= 1 or not all(0 <= p < 1 for p in hide):
         raise ValueError(f"need 0 < train_zoom <= 1 and 0 <= cell_hide < 1, got {cfg.train_zoom}, {hide}")
     if args.cell_hide and not any(is_slot):
         raise ValueError("--cell_hide needs a slot head")
+    if args.slot_pred_goal and not any(pred_w):
+        raise ValueError("--slot_pred_goal needs slot_pred_weight > 0")
     cfg.bptt_horizon, cfg.slot_timescale_spread, cfg.slot_pred_weight = bptt[0], spread[0], pred_w[0]
-    cfg.cell_hide = hide[0]
+    cfg.cell_hide, cfg.slot_pred_goal = hide[0], goal[0]
     num = lambda v: f"{v:g}".replace(".", "p")   # run names are module names: no "." allowed
     cfg._head_names = [
         f"{pathlib.Path(p).stem}_VCL_{cfg.VCL}_NF_{cfg.NF}_{encoder_status}"
         + ("_stepgrad" if sg else "")
         + (f"_bptt{b}" if b != 1 else "")
         + (f"_tspread{num(s)}" if s != 1.0 else "")
-        + (f"_pred{num(w)}" if w else "")
+        + (f"_pred{'grid' if g == 'grid' else ''}{num(w)}" if w else "")
         + (f"_zoom{num(cfg.train_zoom)}" if cfg.train_zoom != 1.0 else "")
         + (f"_hide{num(q)}" if q else "")
-        for p, sg, b, s, w, q in zip(args.config, step_grad, bptt, spread, pred_w, hide)
+        for p, sg, b, s, w, g, q in zip(args.config, step_grad, bptt, spread, pred_w, goal, hide)
     ]
     head_cfgs_flat = []
-    for name, hc, sg, b, s, w, q in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w, hide):
+    for name, hc, sg, b, s, w, g, q in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w, goal, hide):
         entry = dict(hc)
         entry["name"] = name
         entry["mamba_step_grad"] = sg
         entry["bptt_horizon"] = b
         entry["slot_timescale_spread"] = s
-        entry["slot_pred_weight"] = w
+        entry["slot_pred_weight"], entry["slot_pred_goal"] = w, g
         entry["cell_hide"] = q
         head_cfgs_flat.append(entry)
     cfg._head_cfgs_flat = head_cfgs_flat
@@ -323,7 +330,8 @@ def _check_step_grad(model, name, ckpt):
 _ARCH_DEFAULTS = {"slot_readout": "pool", "slot_readout_tau": 1.0,
                   "always_active_slots": 0, "slot_carry": 0.0,
                   "cross_attn_sinkhorn_iters": 0, "cross_attn_scale": 1.0,
-                  "slot_self_attn_center": False, "slot_timescale_spread": 1.0}
+                  "slot_self_attn_center": False, "slot_timescale_spread": 1.0,
+                  "inverted_attn_heads": None}
 
 
 def _arch_flags(model, name) -> dict:
@@ -404,6 +412,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
     amp_ctx: dict = {}
     slot_preds: dict[str, tuple] = {}   # name -> (predictor, its optimizer), see slot_pred.py
     pred_err: dict[str, list] = {}
+    goal_stats: dict[str, list] = {}    # (variance, error of copying the current grid) of the predicted grid, per batch
     # Own random stream for hidden cells.
     hide_rng = torch.Generator(device=cfg.device).manual_seed(cfg.seed + 7919)
 
@@ -415,7 +424,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   "slot_init_std", "bptt_horizon", "slot_pred_weight", "cell_hide", *_ARCH_DEFAULTS):
+                   "slot_init_std", "bptt_horizon", "slot_pred_weight", "slot_pred_goal", "cell_hide", *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -446,7 +455,9 @@ def train(cfg, model, traindata_loader, begin_epoch,
             head = model.heads[name]
             if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
                 raise ValueError(f"[{name}] slot_pred_weight needs a slot head and bptt_horizon > 1")
-            sp = SlotPredictor(head_cfgs[name]["slot_dim"], head.encoder.embed_dim, cfg.device, cfg.seed)
+            on_grid = head_cfgs[name].get("slot_pred_goal", "change") == "grid"
+            sp = SlotPredictor(head_cfgs[name]["slot_dim"], head.encoder.embed_dim, cfg.device, cfg.seed,
+                               **({"cells": head._grid_size} if on_grid else {}))
             sp_opt = torch.optim.Adam(sp.parameters(), lr=1e-3)
             sd = (pred_state_dicts or {}).get(name)
             if sd:
@@ -681,11 +692,13 @@ def train(cfg, model, traindata_loader, begin_epoch,
         for c0 in range(fb, v_len, bptt):
             steps = range(c0, min(c0 + bptt, v_len))
             sp, sp_opt = slot_preds.get(head_name, (None, None))
-            head._pred_log = {"cells": []} if sp is not None else None
+            on_grid = hcfg.get("slot_pred_goal", "change") == "grid"
+            head._pred_log = ({} if on_grid else {"cells": []}) if sp is not None else None
             with autocast_ctx[head_name]:
                 feats = torch.stack([head.encode(video_data[:, :, i - fb:i, :, :],
                                                  None if enc is None else functools.partial(enc, i))
                                      for i in steps], dim=1)
+                grid = feats
                 if hcfg.get("cell_hide", 0.0):
                     feats = _hide_cells(feats, hcfg["cell_hide"], hide_rng)
                 logits, state = head.forward_window(feats, state)          # [B, T, 2]
@@ -694,7 +707,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     log, head._pred_log = head._pred_log, None
                     if len(steps) > SLOT_PRED_AHEAD:
                         valid = torch.stack([i < video_len_orig for i in steps], dim=1)
-                        aux = sp.loss(log["slots"], torch.stack(log["cells"], dim=1), valid)
+                        if on_grid:
+                            aux, *stats = sp.grid_loss(log["slots"], grid, valid)
+                            goal_stats.setdefault(head_name, []).append(torch.stack(stats))
+                        else:
+                            aux = sp.loss(log["slots"], torch.stack(log["cells"], dim=1), valid)
                         pred_err[head_name].append(aux.detach() / (len(steps) - SLOT_PRED_AHEAD))
                     del log
             tmp = getattr(head, "temporal", None)
@@ -869,7 +886,15 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 e_pred = torch.stack(pred_err[name]).mean().item()
                 pred_err[name].clear()
                 shared_writer.log({f"{name}/train/pred_error": e_pred}, step=e * 1000 + 999)
-                print(f"    {name}: prediction error {e_pred:.4f} (1 = no better than 'nothing changes')")
+                base = "the average cell everywhere" if goal_stats.get(name) else "nothing changes"
+                print(f"    {name}: prediction error {e_pred:.4f} (1 = no better than '{base}')")
+            if goal_stats.get(name):
+                v, c = torch.stack(goal_stats[name]).mean(dim=0).tolist()
+                goal_stats[name].clear()
+                shared_writer.log({f"{name}/train/grid_variance": v, f"{name}/train/grid_copy_error": c},
+                                  step=e * 1000 + 999)
+                print(f"    {name}: grid variance {v:.4f} (towards 0 = bland), "
+                      f"error of copying the current grid {c:.4f} (towards 0 = static)")
 
         # Checkpoint
         if (e + 1) % cfg.snapshot_interval == 0:

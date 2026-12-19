@@ -921,9 +921,13 @@ class SlotSSMBlock(nn.Module):
         # Slot k's Mamba dt is multiplied by spread ** (2k / (K-1) - 1): slots run
         # from slow (1/spread) to fast (spread). 1.0 = off. Needs mamba_step_grad.
         slot_timescale_spread: float = 1.0,
+        # Heads of the inverted cross-attention (SlotSSM uses 1). None = num_heads.
+        inverted_attn_heads: int | None = None,
     ):
         super().__init__()
         _require_mamba()
+        if inverted_attn_heads is not None and not use_inverted_attention:
+            raise ValueError("inverted_attn_heads needs use_inverted_attention")
         self.top_k = top_k
         self.num_slots = num_slots
         self.eps_random = eps_random
@@ -983,7 +987,7 @@ class SlotSSMBlock(nn.Module):
             # Single head matches the reference repo default (train.py:122):
             #   encoder_attn_num_heads=1  # for inverted attn to encourage object segmentation
             self.cross_attn = MultiHeadAttention(
-                d_model=slot_dim, num_heads=num_heads,
+                d_model=slot_dim, num_heads=inverted_attn_heads or num_heads,
                 inverted=use_inverted_attention, logit_scale=logit_scale,
                 logit_scale_learnable=logit_scale_learnable,
                 # num_slots + the usage bias: a gradient-free per-slot logit
@@ -2078,6 +2082,8 @@ class SlotSSMTemporalModel(nn.Module):
         slot_init_std: float = 0.02,
         # Per-slot Mamba timescale bands (see SlotSSMBlock). 1.0 = off.
         slot_timescale_spread: float = 1.0,
+        # Heads of the inverted cross-attention (see SlotSSMBlock). None = num_heads.
+        inverted_attn_heads: int | None = None,
     ):
         super().__init__()
         _require_mamba()
@@ -2114,6 +2120,7 @@ class SlotSSMTemporalModel(nn.Module):
                 num_heads=num_heads, block_idx=i,
                 eps_random=eps_random if top_k is not None else 0.0,
                 use_inverted_attention=use_inverted_attention,
+                inverted_attn_heads=inverted_attn_heads,
                 balance_weight=balance_weight if top_k is not None else 0.0,
                 num_slots=num_slots,
                 recency_lambda=recency_lambda if top_k is not None else 0.0,
@@ -2367,6 +2374,7 @@ class ClsVJEPA(nn.Module):
         gumbel_sigma: float = 0.0,
         # Inverted attention (SlotSSM reference repo style)
         use_inverted_attention: bool = False,
+        inverted_attn_heads: int | None = None,
         # Multiplies the cross-attention logits before the softmax. 1.0 = neutral.
         # Applies to dense and sparse alike (shared block). See findings 15.9.
         logit_scale: float = 1.0,
@@ -2519,6 +2527,7 @@ class ClsVJEPA(nn.Module):
                 mamba_expand=mamba_expand, mamba_version=mamba_version,
                 eps_random=eps_random if is_sparse else 0.0,
                 use_inverted_attention=use_inverted_attention,
+                inverted_attn_heads=inverted_attn_heads,
                 balance_weight=balance_weight if is_sparse else 0.0,
                 recency_lambda=recency_lambda if is_sparse else 0.0,
                 recency_rho=recency_rho,
@@ -2831,7 +2840,7 @@ class ClsVJEPA(nn.Module):
         """
         if self._slot_based:
             patches = self._run_encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, embed_dim]
-            if self._pred_log is not None:
+            if self._pred_log is not None and "cells" in self._pred_log:
                 self._pred_log["cells"].append(cell_means(patches.detach(), self._vjepa_n_temp))
             if self._use_spatial_grid:
                 patches = self._spatial_pool_tokens(patches, self._vjepa_n_temp)
@@ -3027,6 +3036,7 @@ class MultiHeadVJEPA(nn.Module):
                 recency_rho=head_cfg.get("recency_rho", 0.9),
                 gumbel_sigma=head_cfg.get("gumbel_sigma", 0.0),
                 use_inverted_attention=head_cfg.get("use_inverted_attention", False),
+                inverted_attn_heads=head_cfg.get("inverted_attn_heads"),
                 logit_scale=head_cfg.get("logit_scale", 1.0),
                 logit_scale_learnable=head_cfg.get("logit_scale_learnable", False),
                 slot_input_gain=head_cfg.get("slot_input_gain", False),
@@ -3126,6 +3136,7 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         recency_rho=cfg.get("recency_rho", 0.9),
         gumbel_sigma=cfg.get("gumbel_sigma", 0.0),
         use_inverted_attention=cfg.get("use_inverted_attention", False),
+        inverted_attn_heads=cfg.get("inverted_attn_heads"),
         logit_scale=cfg.get("logit_scale", 1.0),
         logit_scale_learnable=cfg.get("logit_scale_learnable", False),
         slot_input_gain=cfg.get("slot_input_gain", False),
