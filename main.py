@@ -58,6 +58,7 @@ from movad_core.optim import build_optimizer
 from movad_core import utils as movad_utils
 from model import build_multi_head_vjepa
 import shared_encoder
+from slot_pred import AHEAD as SLOT_PRED_AHEAD, SlotPredictor
 import train_overlap
 
 
@@ -131,6 +132,10 @@ def parse_configs():
                         help="Slot k's Mamba dt is scaled by spread ** (2k/(K-1) - 1), slow to fast slots; "
                              "1 = off. Slot heads with --mamba_step_grad. Adds a '_tspread<S>' suffix "
                              "to run names when not 1 (overrides config)")
+    parser.add_argument("--slot_pred_weight", type=float, default=None,
+                        help="Slot heads with --bptt_horizon > 1 also learn to predict how the 6x6 image cells change "
+                             "4 clip-steps ahead (training only, slot_pred.py); weight of that loss, 0 = off. "
+                             "Adds a '_pred<W>' suffix to run names when not 0 (overrides config)")
     args = parser.parse_args()
 
     # Load all configs
@@ -157,6 +162,7 @@ def parse_configs():
     # Per head, read before the CLI defaults (None) overwrite the master config.
     _yaml_bptt = [hc.get("bptt_horizon", 1) for hc in all_cfgs]
     _yaml_spread = [hc.get("slot_timescale_spread", 1.0) for hc in all_cfgs]
+    _yaml_pred = [hc.get("slot_pred_weight", 0.0) for hc in all_cfgs]
 
     cfg.update(vars(args))
 
@@ -209,21 +215,25 @@ def parse_configs():
     is_slot = [hc.get("temporal_model", "lstm") in ("slotssm", "sparse_slotssm") for hc in all_cfgs]
     spread = [float(args.slot_timescale_spread if args.slot_timescale_spread is not None and sl else ys)
               for ys, sl in zip(_yaml_spread, is_slot)]
-    cfg.bptt_horizon, cfg.slot_timescale_spread = bptt[0], spread[0]
+    pred_w = [float(args.slot_pred_weight if args.slot_pred_weight is not None and sl else yp)
+              for yp, sl in zip(_yaml_pred, is_slot)]
+    cfg.bptt_horizon, cfg.slot_timescale_spread, cfg.slot_pred_weight = bptt[0], spread[0], pred_w[0]
     cfg._head_names = [
         f"{pathlib.Path(p).stem}_VCL_{cfg.VCL}_NF_{cfg.NF}_{encoder_status}"
         + ("_stepgrad" if sg else "")
         + (f"_bptt{b}" if b != 1 else "")
         + (f"_tspread{s:g}" if s != 1.0 else "")
-        for p, sg, b, s in zip(args.config, step_grad, bptt, spread)
+        + (f"_pred{w:g}" if w else "")
+        for p, sg, b, s, w in zip(args.config, step_grad, bptt, spread, pred_w)
     ]
     head_cfgs_flat = []
-    for name, hc, sg, b, s in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread):
+    for name, hc, sg, b, s, w in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w):
         entry = dict(hc)
         entry["name"] = name
         entry["mamba_step_grad"] = sg
         entry["bptt_horizon"] = b
         entry["slot_timescale_spread"] = s
+        entry["slot_pred_weight"] = w
         head_cfgs_flat.append(entry)
     cfg._head_cfgs_flat = head_cfgs_flat
 
@@ -306,6 +316,13 @@ def _saved_arch_flags(model, name) -> dict:
     return {k: v for k, v in _arch_flags(model, name).items() if v != _ARCH_DEFAULTS[k]}
 
 
+def _saved_predictor(slot_preds, name) -> dict:
+    if name not in slot_preds:
+        return {}
+    sp, sp_opt = slot_preds[name]
+    return {"slot_predictor": {"model": sp.state_dict(), "optimizer": sp_opt.state_dict()}}
+
+
 def _check_arch_flags(model, name, ckpt, strict):
     """Error on a flag mismatch when evaluating; warn (warm start) when training."""
     saved = {**_ARCH_DEFAULTS, **ckpt.get("arch_flags", {})}
@@ -328,7 +345,7 @@ def _check_arch_flags(model, name, ckpt, strict):
 # ---------------------------------------------------------------------------
 def train(cfg, model, traindata_loader, begin_epoch,
           testdata_loader=None, validation_epoch_step=10,
-          opt_state_dicts=None, wandb_resume_id=None):
+          opt_state_dicts=None, wandb_resume_id=None, pred_state_dicts=None):
     """Train a MultiHeadVJEPA: encode each clip-step once (frozen encoder), then loop heads sequentially.
 
     Heads are trained **independently** — different losses, different
@@ -349,6 +366,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
     output_dirs: dict[str, str] = {}
     autocast_ctx: dict[str, object] = {}
     amp_ctx: dict = {}
+    slot_preds: dict[str, tuple] = {}   # name -> (predictor, its optimizer), see slot_pred.py
+    pred_err: dict[str, list] = {}
 
     for name in head_names:
         hc = model.head_configs.get(name, {})
@@ -358,7 +377,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   "slot_init_std", "bptt_horizon", *_ARCH_DEFAULTS):
+                   "slot_init_std", "bptt_horizon", "slot_pred_weight", *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -380,6 +399,19 @@ def train(cfg, model, traindata_loader, begin_epoch,
             None,
         )
         optimizer[name] = opt
+        if head_cfgs[name].get("slot_pred_weight", 0.0):
+            head = model.heads[name]
+            if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
+                raise ValueError(f"[{name}] slot_pred_weight needs a slot head and bptt_horizon > 1")
+            sp = SlotPredictor(head_cfgs[name]["slot_dim"], head.encoder.embed_dim, cfg.device, cfg.seed)
+            sp_opt = torch.optim.Adam(sp.parameters(), lr=1e-3)
+            sd = (pred_state_dicts or {}).get(name)
+            if sd:
+                sp.load_state_dict(sd["model"])
+                sp_opt.load_state_dict(sd["optimizer"])
+            slot_preds[name], pred_err[name] = (sp, sp_opt), []
+            print(f"  [{name}] slots also predict the next frames, weight {head_cfgs[name]['slot_pred_weight']:g} "
+                  f"(training only, {sum(p.numel() for p in sp.parameters()) / 1e6:.2f}M)")
         if head_cfgs[name].get("bptt_horizon", 1) != 1:
             why = model.heads[name].window_unsupported()
             if why and model.heads[name].temporal_type in ("slotssm", "sparse_slotssm", "mamba"):
@@ -605,11 +637,21 @@ def train(cfg, model, traindata_loader, begin_epoch,
         slot_diag = {}
         for c0 in range(fb, v_len, bptt):
             steps = range(c0, min(c0 + bptt, v_len))
+            sp, sp_opt = slot_preds.get(head_name, (None, None))
+            head._pred_log = {"cells": []} if sp is not None else None
             with autocast_ctx[head_name]:
                 feats = torch.stack([head.encode(video_data[:, :, i - fb:i, :, :],
                                                  None if enc is None else functools.partial(enc, i))
                                      for i in steps], dim=1)
                 logits, state = head.forward_window(feats, state)          # [B, T, 2]
+                aux = None
+                if sp is not None:
+                    log, head._pred_log = head._pred_log, None
+                    if len(steps) > SLOT_PRED_AHEAD:
+                        valid = torch.stack([i < video_len_orig for i in steps], dim=1)
+                        aux = sp.loss(log["slots"], torch.stack(log["cells"], dim=1), valid)
+                        pred_err[head_name].append(aux.detach() / (len(steps) - SLOT_PRED_AHEAD))
+                    del log
             tmp = getattr(head, "temporal", None)
             mm = getattr(tmp, "_slot_mass_min", None)
             if mm is not None and not (isinstance(mm, torch.Tensor) and torch.isnan(mm)):
@@ -642,11 +684,16 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 for v in torch.stack(loss_hist).tolist():
                     total_loss_val += v
             opt.zero_grad()
+            if aux is not None:
+                sp_opt.zero_grad()
+                acc_loss = acc_loss + hcfg["slot_pred_weight"] * aux
             acc_loss.backward()
             if grad_clip is not None:
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in head.parameters() if p.requires_grad], grad_clip)
             opt.step()
+            if aux is not None:
+                sp_opt.step()
             if after_first_step is not None:
                 after_first_step()
                 after_first_step = None
@@ -749,6 +796,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
             e_loss = epoch_losses[name] / max(epoch_frames[name], 1)
             shared_writer.log({f"{name}/train/epoch_loss": e_loss}, step=e * 1000 + 999)
             print(f"    {name}: avg_loss={e_loss:.4f}  ({epoch_frames[name]} frames)")
+            if pred_err.get(name):
+                e_pred = torch.stack(pred_err[name]).mean().item()
+                pred_err[name].clear()
+                shared_writer.log({f"{name}/train/pred_error": e_pred}, step=e * 1000 + 999)
+                print(f"    {name}: prediction error {e_pred:.4f} (1 = no better than 'nothing changes')")
 
         # Checkpoint
         if (e + 1) % cfg.snapshot_interval == 0:
@@ -768,6 +820,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                         "wandb_run_id": _wandb_run_id,
                         "mamba_step_grad": _head_step_grad(model, name),
                         "arch_flags": _saved_arch_flags(model, name),
+                        **_saved_predictor(slot_preds, name),
                     },
                     ckpt_path,
                 )
@@ -816,6 +869,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     "wandb_run_id": _wandb_run_id,
                     "mamba_step_grad": _head_step_grad(model, name),
                     "arch_flags": _saved_arch_flags(model, name),
+                    **_saved_predictor(slot_preds, name),
                 },
                 ckpt_path,
             )
@@ -1047,6 +1101,7 @@ if __name__ == "__main__":
 
     # Resume / load checkpoints per head
     opt_state_dicts = {}
+    pred_state_dicts = {}
     wandb_resume_id = None
     if cfg.epoch != -1:
         for name, head in model.heads.items():
@@ -1063,6 +1118,7 @@ if __name__ == "__main__":
                 _load_head_state_dict(head, ckpt["model_state_dict"],
                                       strict=cfg.train_encoder)
                 opt_state_dicts[name] = ckpt.get("optimizer_state_dict")
+                pred_state_dicts[name] = ckpt.get("slot_predictor")
                 if wandb_resume_id is None:
                     wandb_resume_id = ckpt.get("wandb_run_id")
                 ep = ckpt["epoch"] + 1
@@ -1078,7 +1134,7 @@ if __name__ == "__main__":
         train(cfg, model, traindata_loader, epoch_val,
               testdata_loader=testdata_loader,
               validation_epoch_step=val_step,
-              opt_state_dicts=opt_state_dicts,
+              opt_state_dicts=opt_state_dicts, pred_state_dicts=pred_state_dicts,
               wandb_resume_id=wandb_resume_id)
 
     elif cfg.phase == "test":

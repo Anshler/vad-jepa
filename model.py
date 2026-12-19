@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _checkpoint
 
+from slot_pred import cell_means
 from vjepa_encoder import VJEPA2Encoder, build_vjepa2_encoder
 from swin_encoder import SwinEncoder, build_swin_encoder
 
@@ -2438,6 +2439,8 @@ class ClsVJEPA(nn.Module):
         self.train_encoder = train_encoder
         # Recompute encoder activations in backward (set by the training loop for bptt > 1).
         self._ckpt_encoder = False
+        # Set to a dict by the training loop when the slots have a prediction job (slot_pred.py).
+        self._pred_log = None
 
         _init_rng = torch.get_rng_state()
         _init_cuda_rng = (torch.cuda.get_rng_state_all()
@@ -2828,6 +2831,8 @@ class ClsVJEPA(nn.Module):
         """
         if self._slot_based:
             patches = self._run_encoder(x, return_patches=True) if enc_out is None else enc_out()  # [B, N, embed_dim]
+            if self._pred_log is not None:
+                self._pred_log["cells"].append(cell_means(patches.detach(), self._vjepa_n_temp))
             if self._use_spatial_grid:
                 patches = self._spatial_pool_tokens(patches, self._vjepa_n_temp)
             return patches
@@ -2898,6 +2903,8 @@ class ClsVJEPA(nn.Module):
         B, T = feats.shape[:2]
         if self._slot_based:
             slots, new_state = self.temporal.forward_window(feats, state)  # [B, T, K, D]
+            if self._pred_log is not None:
+                self._pred_log["slots"] = slots
             return self._slot_logits(slots.reshape(B * T, *slots.shape[2:])).reshape(B, T, -1), new_state
         x, new_state = self.temporal.forward_window(feats, state)
         return self._head_logits(x), new_state
