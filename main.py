@@ -57,6 +57,7 @@ from movad_core.metrics import evaluation, print_results
 from movad_core.optim import build_optimizer
 from movad_core import utils as movad_utils
 from model import build_multi_head_vjepa
+import resume_state
 import shared_encoder
 from slot_pred import AHEAD as SLOT_PRED_AHEAD, SlotPredictor
 import train_overlap
@@ -350,6 +351,14 @@ def _saved_predictor(slot_preds, name) -> dict:
     return {"slot_predictor": {"model": sp.state_dict(), "optimizer": sp_opt.state_dict()}}
 
 
+def _validated(cfg, name, epoch) -> bool:
+    """Validation results of ``epoch`` exist and are not left over from an earlier run in the same folder."""
+    run = os.path.join(cfg.output, name)
+    results = os.path.join(run, "eval", f"results-{epoch:02d}.pkl")
+    ckpt = os.path.join(run, "checkpoints", f"model-{epoch:02d}.pt")
+    return os.path.exists(results) and os.path.getmtime(results) >= os.path.getmtime(ckpt)
+
+
 def _check_arch_flags(model, name, ckpt, strict):
     """Error on a flag mismatch when evaluating; warn (warm start) when training."""
     saved = {**_ARCH_DEFAULTS, **ckpt.get("arch_flags", {})}
@@ -372,7 +381,7 @@ def _check_arch_flags(model, name, ckpt, strict):
 # ---------------------------------------------------------------------------
 def train(cfg, model, traindata_loader, begin_epoch,
           testdata_loader=None, validation_epoch_step=10,
-          opt_state_dicts=None, wandb_resume_id=None, pred_state_dicts=None):
+          opt_state_dicts=None, wandb_resume_id=None, pred_state_dicts=None, random_state=None):
     """Train a MultiHeadVJEPA: encode each clip-step once (frozen encoder), then loop heads sequentially.
 
     Heads are trained **independently** — different losses, different
@@ -395,8 +404,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
     amp_ctx: dict = {}
     slot_preds: dict[str, tuple] = {}   # name -> (predictor, its optimizer), see slot_pred.py
     pred_err: dict[str, list] = {}
-    # Own random stream for hidden cells; a resumed run continues with different draws than its first epochs.
-    hide_rng = torch.Generator(device=cfg.device).manual_seed(cfg.seed + 7919 * (begin_epoch + 1))
+    # Own random stream for hidden cells.
+    hide_rng = torch.Generator(device=cfg.device).manual_seed(cfg.seed + 7919)
 
     for name in head_names:
         hc = model.head_configs.get(name, {})
@@ -739,6 +748,30 @@ def train(cfg, model, traindata_loader, begin_epoch,
     # Epoch loop
     # -------------------------------------------------------------------
     model.train(True)
+    if begin_epoch > 0:
+        val_step = validation_epoch_step if testdata_loader is not None else None
+        # A validation that the stop cut off (its checkpoint is written before it).
+        if (val_step and begin_epoch % val_step == 0 and all(n in (opt_state_dicts or {}) for n in head_names)
+                and not all(_validated(cfg, n, begin_epoch) for n in head_names)):
+            print(f"\n  === Validation at epoch {begin_epoch} (missing) ===")
+            with torch.random.fork_rng(devices=[]):   # its loader's draw is counted below
+                _evaluate_model(cfg, model, testdata_loader, begin_epoch, writer=shared_writer,
+                                autocast_ctx=autocast_ctx)
+            torch.cuda.empty_cache()
+            gc.collect()
+            model.train(True)
+        if random_state is not None and random_state["seed"] != cfg.seed:
+            print(f"  [resume] seed changed from {random_state['seed']} to {cfg.seed}: new data order and augmentations")
+        elif random_state is not None:
+            resume_state.restore(random_state, cfg.device, hide_rng)
+            print("  [resume] random state restored: data order, augmentations and dropout continue")
+        elif resume_state.recalculate(cfg, model.heads, head_cfgs, autocast_ctx, len(traindata_loader), begin_epoch,
+                                      val_step, hide_rng):
+            print(f"  [resume] random state after epoch {begin_epoch} recalculated (not in the checkpoint; assumes the same "
+                  "settings): data order, augmentations and dropout continue")
+        else:
+            print("  [resume] random state not in the checkpoint and not recalculable without loader workers, a fixed VCL "
+                  "and a GPU: data order and augmentations restart from the seed")
 
     for e in range(begin_epoch, cfg.epochs):
         epoch_losses = {n: 0.0 for n in head_names}
@@ -844,6 +877,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 shared.check()  # no checkpoint after an in-place change to the shared encoder output
             # Earlier writes finish first; an earlier failure is raised only after this checkpoint is queued.
             ckpt_saver.join()
+            rnd_state = resume_state.capture(
+                cfg.seed, cfg.device, hide_rng, testdata_loader is not None and (e + 1) % validation_epoch_step == 0)
             for name in head_names:
                 ckpt_path = os.path.join(output_dirs[name], "checkpoints", f"model-{e+1:02d}.pt")
                 queued = ckpt_saver.save(
@@ -856,6 +891,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                         "wandb_run_id": _wandb_run_id,
                         "mamba_step_grad": _head_step_grad(model, name),
                         "arch_flags": _saved_arch_flags(model, name),
+                        "random_state": rnd_state,
                         **_saved_predictor(slot_preds, name),
                     },
                     ckpt_path,
@@ -893,6 +929,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
     # Save final checkpoint if not already saved at the last epoch
     if cfg.epochs % cfg.snapshot_interval != 0:
         ckpt_saver.join()
+        rnd_state = resume_state.capture(cfg.seed, cfg.device, hide_rng, False)
         for name in head_names:
             ckpt_path = os.path.join(output_dirs[name], "checkpoints", f"model-{cfg.epochs:02d}.pt")
             queued = ckpt_saver.save(
@@ -905,6 +942,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                     "wandb_run_id": _wandb_run_id,
                     "mamba_step_grad": _head_step_grad(model, name),
                     "arch_flags": _saved_arch_flags(model, name),
+                    "random_state": rnd_state,
                     **_saved_predictor(slot_preds, name),
                 },
                 ckpt_path,
@@ -1038,7 +1076,7 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
         os.makedirs(eval_dir, exist_ok=True)
         filename = os.path.join(eval_dir, f"results-{epoch:02d}.pkl")
 
-        with open(filename, "wb") as f:
+        with open(filename + ".tmp", "wb") as f:
             pickle.dump(
                 {
                     "targets": res["targets_all"],
@@ -1051,6 +1089,7 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
                 },
                 f,
             )
+        os.replace(filename + ".tmp", filename)   # never a half-written results file
 
         content = movad_utils.load_results(filename)
         (auc_roc, auc_pr, f1_one, f1_mean, accuracy,
@@ -1069,7 +1108,7 @@ def _evaluate_model(cfg, model, testdata_loader, epoch, writer=None, autocast_ct
                     f"{name}/val/f1": f1_one,
                     f"{name}/val/f1_mean": f1_mean,
                     f"{name}/val/accuracy": accuracy,
-                }, step=epoch * 1000 - 1)
+                }, step=max(epoch * 1000 - 1, writer.step))   # a validation redone on resume logs at the next step
             except Exception:
                 pass
 
@@ -1139,6 +1178,7 @@ if __name__ == "__main__":
     opt_state_dicts = {}
     pred_state_dicts = {}
     wandb_resume_id = None
+    random_state = None
     if cfg.epoch != -1:
         for name, head in model.heads.items():
             head_output = os.path.join(cfg.output, name)
@@ -1157,6 +1197,8 @@ if __name__ == "__main__":
                 pred_state_dicts[name] = ckpt.get("slot_predictor")
                 if wandb_resume_id is None:
                     wandb_resume_id = ckpt.get("wandb_run_id")
+                if random_state is None:
+                    random_state = ckpt.get("random_state")
                 ep = ckpt["epoch"] + 1
                 print(f"  [{name}] resumed from epoch {ep}")
             except FileNotFoundError:
@@ -1171,7 +1213,7 @@ if __name__ == "__main__":
               testdata_loader=testdata_loader,
               validation_epoch_step=val_step,
               opt_state_dicts=opt_state_dicts, pred_state_dicts=pred_state_dicts,
-              wandb_resume_id=wandb_resume_id)
+              wandb_resume_id=wandb_resume_id, random_state=random_state)
 
     elif cfg.phase == "test":
         if cfg.epoch == -1:

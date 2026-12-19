@@ -201,6 +201,8 @@ python main.py --config cfgs/vjepa_slotssm.yaml --phase test --epoch 190
 python main.py --config cfgs/vjepa_slotssm.yaml --phase train --epoch 50
 ```
 
+Use the same flags as the stopped run plus `--epoch <last saved epoch>`. Data order, augmentations and dropout continue as if the run had not been interrupted.
+
 ### Key CLI Flags
 
 | Flag | Default | Description |
