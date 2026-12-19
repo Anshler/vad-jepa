@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import platform
 
-from random import randint
+from random import Random, randint
 from copy import deepcopy
 from PIL import Image
 from torch.utils.data import Dataset
@@ -111,13 +111,14 @@ class AnomalySubBatch(object):
 class Dota(Dataset):
     letterbox = None  # (rows, cols): read_video returns pad_frames-letterboxed uint8 frames
     video_dtype = None  # dtype the final video sample is cast to
+    zoom_min = 1.0  # < 1: each clip is a random crop of zoom_min..1 of the frame's width and height
 
     def __init__(
             self, root_path, phase,
             transforms={'image': None},
             VCL=None,
             vertical_flip_prob=0., horizontal_flip_prob=0.,
-            letterbox=None, video_dtype=None):
+            letterbox=None, video_dtype=None, zoom_min=1.0):
         self.root_path = root_path
         self.phase = phase  # 'train', 'test', 'play'
         self.transforms = transforms
@@ -125,6 +126,7 @@ class Dota(Dataset):
         self.VCL = VCL
         self.letterbox = letterbox
         self.video_dtype = video_dtype
+        self.zoom_min = float(zoom_min)
 
         if vertical_flip_prob > 0.:
             self.vflipper = RandomVerticalFlip(vertical_flip_prob)
@@ -232,16 +234,32 @@ class Dota(Dataset):
                 path = os.path.join(frames_dir, name)
                 names.append(path)
         if self.letterbox is not None:
-            return self._read_letterboxed(names), len(names)
+            return self._read_letterboxed(names, self._zoom_window(index, sub_batch.begin)), len(names)
         frames = np.array(list(map(read_file, names)))
         video_len_orig = len(frames)
         frames = self._add_video_filler(frames)
         return frames.astype('float32'), video_len_orig
 
-    def _read_letterboxed(self, names):
+    def _zoom_window(self, index, begin):
+        """(size, row, column) of the clip's crop as fractions, or None.
+
+        Its own random stream, so the windows and flips stay those of a run without zoom.
+        """
+        if self.zoom_min >= 1.0:
+            return None
+        rng = Random(f"{torch.initial_seed()}-{index}-{begin}")
+        return rng.uniform(self.zoom_min, 1.0), rng.random(), rng.random()
+
+    def _read_letterboxed(self, names, zoom=None):
         """pad_frames(letterbox) of the frames + filler as uint8, without the full-resolution float32 copy."""
         rows, cols = self.letterbox
         ims = list(map(read_file, names))
+        if zoom is not None and ims:
+            size, row, col = zoom
+            h, w = ims[0].shape[:2]
+            hh, ww = int(h * size), int(w * size)
+            y0, x0 = int(row * (h - hh + 1)), int(col * (w - ww + 1))
+            ims = [im[y0:y0 + hh, x0:x0 + ww] for im in ims]
         shape = ims[0].shape if ims else None
         if not ims or len(shape) != 3 or shape[2] == 1 or any(im.shape != shape for im in ims):
             # Unusual frames: the original path (same values, or the same error).
@@ -358,7 +376,7 @@ def setup_dota(Dota, cfg, num_workers=-1,
             VCL=VCL,
             vertical_flip_prob=vertical_flip_prob,
             horizontal_flip_prob=horizontal_flip_prob,
-            letterbox=letterbox, video_dtype=video_dtype)
+            letterbox=letterbox, video_dtype=video_dtype, zoom_min=cfg.get('train_zoom', 1.0))
         traindata_loader = DataLoader(
             dataset=train_data, batch_size=cfg.batch_size,
             shuffle=True, drop_last=True, num_workers=num_workers,

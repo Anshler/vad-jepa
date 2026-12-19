@@ -136,6 +136,12 @@ def parse_configs():
                         help="Slot heads with --bptt_horizon > 1 also learn to predict how the 6x6 image cells change "
                              "4 clip-steps ahead (training only, slot_pred.py); weight of that loss, 0 = off. "
                              "Adds a '_pred<W>' suffix to run names when not 0 (overrides config)")
+    parser.add_argument("--train_zoom", type=float, default=None,
+                        help="Training clips are random crops of this..1 of the frame's width and height (e.g. 0.6), "
+                             "one crop per clip; 1 = off. Adds a '_zoom<Z>' suffix to run names, 0.6 -> 0p6 (overrides config)")
+    parser.add_argument("--cell_hide", type=float, default=None,
+                        help="Share of the image cells hidden from all slots in training, redrawn per window (e.g. 0.5); "
+                             "0 = off. Slot heads with --bptt_horizon > 1. Adds a '_hide<P>' suffix (overrides config)")
     args = parser.parse_args()
 
     # Load all configs
@@ -163,6 +169,8 @@ def parse_configs():
     _yaml_bptt = [hc.get("bptt_horizon", 1) for hc in all_cfgs]
     _yaml_spread = [hc.get("slot_timescale_spread", 1.0) for hc in all_cfgs]
     _yaml_pred = [hc.get("slot_pred_weight", 0.0) for hc in all_cfgs]
+    _yaml_hide = [hc.get("cell_hide", 0.0) for hc in all_cfgs]
+    _yaml_zoom = cfg.get("train_zoom", 1.0)
 
     cfg.update(vars(args))
 
@@ -217,23 +225,34 @@ def parse_configs():
               for ys, sl in zip(_yaml_spread, is_slot)]
     pred_w = [float(args.slot_pred_weight if args.slot_pred_weight is not None and sl else yp)
               for yp, sl in zip(_yaml_pred, is_slot)]
+    hide = [float(args.cell_hide if args.cell_hide is not None and sl else yh) for yh, sl in zip(_yaml_hide, is_slot)]
+    cfg.train_zoom = float(args.train_zoom if args.train_zoom is not None else _yaml_zoom)   # one loader for all heads
+    if not 0 < cfg.train_zoom <= 1 or not all(0 <= p < 1 for p in hide):
+        raise ValueError(f"need 0 < train_zoom <= 1 and 0 <= cell_hide < 1, got {cfg.train_zoom}, {hide}")
+    if args.cell_hide and not any(is_slot):
+        raise ValueError("--cell_hide needs a slot head")
     cfg.bptt_horizon, cfg.slot_timescale_spread, cfg.slot_pred_weight = bptt[0], spread[0], pred_w[0]
+    cfg.cell_hide = hide[0]
+    num = lambda v: f"{v:g}".replace(".", "p")   # run names are module names: no "." allowed
     cfg._head_names = [
         f"{pathlib.Path(p).stem}_VCL_{cfg.VCL}_NF_{cfg.NF}_{encoder_status}"
         + ("_stepgrad" if sg else "")
         + (f"_bptt{b}" if b != 1 else "")
-        + (f"_tspread{s:g}" if s != 1.0 else "")
-        + (f"_pred{w:g}" if w else "")
-        for p, sg, b, s, w in zip(args.config, step_grad, bptt, spread, pred_w)
+        + (f"_tspread{num(s)}" if s != 1.0 else "")
+        + (f"_pred{num(w)}" if w else "")
+        + (f"_zoom{num(cfg.train_zoom)}" if cfg.train_zoom != 1.0 else "")
+        + (f"_hide{num(q)}" if q else "")
+        for p, sg, b, s, w, q in zip(args.config, step_grad, bptt, spread, pred_w, hide)
     ]
     head_cfgs_flat = []
-    for name, hc, sg, b, s, w in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w):
+    for name, hc, sg, b, s, w, q in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w, hide):
         entry = dict(hc)
         entry["name"] = name
         entry["mamba_step_grad"] = sg
         entry["bptt_horizon"] = b
         entry["slot_timescale_spread"] = s
         entry["slot_pred_weight"] = w
+        entry["cell_hide"] = q
         head_cfgs_flat.append(entry)
     cfg._head_cfgs_flat = head_cfgs_flat
 
@@ -316,6 +335,14 @@ def _saved_arch_flags(model, name) -> dict:
     return {k: v for k, v in _arch_flags(model, name).items() if v != _ARCH_DEFAULTS[k]}
 
 
+def _hide_cells(feats, share, rng):
+    """Drop the same random ``share`` of the cells from all ``T`` steps of each window: ``[B, T, N, D]`` -> ``[B, T, n, D]``."""
+    B, T, N, D = feats.shape
+    keep = max(1, round(N * (1 - share)))
+    idx = torch.rand(B, N, device=feats.device, generator=rng).argsort(dim=1)[:, :keep].sort(dim=1).values
+    return feats.gather(2, idx[:, None, :, None].expand(B, T, keep, D))
+
+
 def _saved_predictor(slot_preds, name) -> dict:
     if name not in slot_preds:
         return {}
@@ -368,6 +395,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
     amp_ctx: dict = {}
     slot_preds: dict[str, tuple] = {}   # name -> (predictor, its optimizer), see slot_pred.py
     pred_err: dict[str, list] = {}
+    # Own random stream for hidden cells; a resumed run continues with different draws than its first epochs.
+    hide_rng = torch.Generator(device=cfg.device).manual_seed(cfg.seed + 7919 * (begin_epoch + 1))
 
     for name in head_names:
         hc = model.head_configs.get(name, {})
@@ -377,7 +406,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   "slot_init_std", "bptt_horizon", "slot_pred_weight", *_ARCH_DEFAULTS):
+                   "slot_init_std", "bptt_horizon", "slot_pred_weight", "cell_hide", *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -399,6 +428,11 @@ def train(cfg, model, traindata_loader, begin_epoch,
             None,
         )
         optimizer[name] = opt
+        if head_cfgs[name].get("cell_hide", 0.0):
+            head = model.heads[name]
+            if (head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm")
+                    or hc.get("slot_pos_pe", False)):
+                raise ValueError(f"[{name}] cell_hide needs a slot head without slot_pos_pe and bptt_horizon > 1")
         if head_cfgs[name].get("slot_pred_weight", 0.0):
             head = model.heads[name]
             if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
@@ -643,6 +677,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 feats = torch.stack([head.encode(video_data[:, :, i - fb:i, :, :],
                                                  None if enc is None else functools.partial(enc, i))
                                      for i in steps], dim=1)
+                if hcfg.get("cell_hide", 0.0):
+                    feats = _hide_cells(feats, hcfg["cell_hide"], hide_rng)
                 logits, state = head.forward_window(feats, state)          # [B, T, 2]
                 aux = None
                 if sp is not None:
