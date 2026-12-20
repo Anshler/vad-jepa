@@ -1286,22 +1286,29 @@ class SlotSSMBlock(nn.Module):
     # Helpers
     # ------------------------------------------------------------------
 
-    def _pos_pe(self, x):
-        """Cached fixed sincos table for `x`'s token count, device and dtype."""
-        key = (x.shape[1], x.dtype, str(x.device))
+    def _pos_pe(self, x, cells=None):
+        """Cached fixed sincos table for `x`'s token count, device and dtype.
+
+        ``cells = (idx [B, n], N)``: `x` ``[B*T, n, D]`` holds only cells ``idx`` of an ``N``-cell grid; they keep
+        their positions in that grid.
+        """
+        n = x.shape[1] if cells is None else cells[1]
+        key = (n, x.dtype, str(x.device))
         pe = self._pe_cache.get(key)
         if pe is None:
-            pe = _sincos_2d_pos_embed(x.shape[1], x.shape[-1], x.device, x.dtype)
+            pe = _sincos_2d_pos_embed(n, x.shape[-1], x.device, x.dtype)
             self._pe_cache[key] = pe
+        if cells is not None:
+            pe = pe[0][cells[0]].repeat_interleave(x.shape[0] // len(cells[0]), dim=0)
         return pe
 
-    def _cross_attn(self, slots, ref_raw):
+    def _cross_attn(self, slots, ref_raw, cells=None):
         ref_proj = self.input_proj(ref_raw)                       # [B, N, D]
         # Optional FIXED positional embedding on the tokens the slots read, added
         # in slot space just before the LayerNorm -- a constant per position, so
         # it survives the norm as a direction change and adds no parameters.
         if self.slot_pos_pe:
-            ref_proj = ref_proj + self._pos_pe(ref_proj)
+            ref_proj = ref_proj + self._pos_pe(ref_proj, cells)
         q = self.cross_attn_input_norm(slots)                     # [B, K, D]
         kv = self.cross_attn_ref_norm(ref_proj)                   # [B, N, D]
         if self._cross_attn_custom:
@@ -1915,11 +1922,12 @@ class SlotSSMBlock(nn.Module):
             return "slot_bias_gamma (in-place per-frame update)"
         return None
 
-    def forward_window(self, slots, ref_raw, cache: MambaCache):
+    def forward_window(self, slots, ref_raw, cache: MambaCache, cells=None):
         """``T`` frames at once: slots ``[B, T, K, D]``, ref_raw ``[B, T, N, Din]``.
 
         The same function as ``T`` calls of ``forward`` under ``mamba_step_grad``,
         with the Mamba recurrence differentiable across the ``T`` frames.
+        ``cells``: see ``_pos_pe``.
         """
         why = self.window_unsupported()
         if why or self._diag_enabled or self._route_override is not None or self._content_mode is not None:
@@ -1927,7 +1935,7 @@ class SlotSSMBlock(nn.Module):
         B, T, K, D = slots.shape
         BT = B * T
         s = slots.reshape(BT, K, D)
-        cross = self._cross_attn(s, ref_raw.reshape(BT, *ref_raw.shape[2:]))
+        cross = self._cross_attn(s, ref_raw.reshape(BT, *ref_raw.shape[2:]), cells)
         layer_idx = self.mamba.layer_idx
         kv = cache.key_value_memory_dict.get(layer_idx)
         conv0, ssm0 = (None, None) if kv is None else kv
@@ -2315,11 +2323,12 @@ class SlotSSMTemporalModel(nn.Module):
             return "slot_carry"
         return next((w for w in (blk.window_unsupported() for blk in self.blocks) if w), None)
 
-    def forward_window(self, patches, cache: MambaCache | None = None):
+    def forward_window(self, patches, cache: MambaCache | None = None, cells=None):
         """``T`` frames at once: patches ``[B, T, N, Din]`` -> slots ``[B, T, K, D]``.
 
         Same function as ``T`` calls of ``forward``; gradients flow through the
         Mamba state across the frames. The returned cache holds detached states.
+        ``cells``: see ``SlotSSMBlock._pos_pe``.
         """
         why = self.window_unsupported()
         if why:
@@ -2332,7 +2341,7 @@ class SlotSSMTemporalModel(nn.Module):
         bal = 0.0
         usage = torch.tensor(0.0)
         for blk in self.blocks:
-            slots = blk.forward_window(slots, patches, cache)
+            slots = blk.forward_window(slots, patches, cache, cells)
             if blk.top_k is not None:
                 ent = ent + blk._gate_entropy
                 bal = bal + blk._gate_balance
@@ -2903,15 +2912,16 @@ class ClsVJEPA(nn.Module):
     def supports_window(self) -> bool:
         return self.window_unsupported() is None
 
-    def forward_window(self, feats, state=None):
+    def forward_window(self, feats, state=None, cells=None):
         """``T`` consecutive clip-steps at once: ``feats`` ``[B, T, ...]`` from ``encode``.
 
         Returns logits ``[B, T, 2]`` and the state after the last step; gradients
         flow through the recurrent state across the ``T`` steps.
+        ``cells = (idx [B, n], N)``: a slot head gets only cells ``idx`` of its ``N``-cell grid.
         """
         B, T = feats.shape[:2]
         if self._slot_based:
-            slots, new_state = self.temporal.forward_window(feats, state)  # [B, T, K, D]
+            slots, new_state = self.temporal.forward_window(feats, state, cells)  # [B, T, K, D]
             if self._pred_log is not None:
                 self._pred_log["slots"] = slots
             return self._slot_logits(slots.reshape(B * T, *slots.shape[2:])).reshape(B, T, -1), new_state

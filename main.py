@@ -59,7 +59,7 @@ from movad_core import utils as movad_utils
 from model import build_multi_head_vjepa
 import resume_state
 import shared_encoder
-from slot_pred import AHEAD as SLOT_PRED_AHEAD, SlotPredictor
+from slot_pred import AHEAD as SLOT_PRED_AHEAD, SlotPredictor, grid_goal
 import train_overlap
 
 
@@ -345,11 +345,13 @@ def _saved_arch_flags(model, name) -> dict:
 
 
 def _hide_cells(feats, share, rng):
-    """Drop the same random ``share`` of the cells from all ``T`` steps of each window: ``[B, T, N, D]`` -> ``[B, T, n, D]``."""
+    """Drop the same random ``share`` of the cells from all ``T`` steps of each window.
+
+    ``[B, T, N, D]`` -> ``[B, T, n, D]`` and the indices of the kept cells ``[B, n]``."""
     B, T, N, D = feats.shape
     keep = max(1, round(N * (1 - share)))
     idx = torch.rand(B, N, device=feats.device, generator=rng).argsort(dim=1)[:, :keep].sort(dim=1).values
-    return feats.gather(2, idx[:, None, :, None].expand(B, T, keep, D))
+    return feats.gather(2, idx[:, None, :, None].expand(B, T, keep, D)), idx
 
 
 def _saved_predictor(slot_preds, name) -> dict:
@@ -412,7 +414,7 @@ def train(cfg, model, traindata_loader, begin_epoch,
     amp_ctx: dict = {}
     slot_preds: dict[str, tuple] = {}   # name -> (predictor, its optimizer), see slot_pred.py
     pred_err: dict[str, list] = {}
-    goal_stats: dict[str, list] = {}    # (variance, error of copying the current grid) of the predicted grid, per batch
+    goal_stats: dict[str, list] = {}    # per batch: grid variance, error of copying the current grid[, error on the hidden cells]
     # Own random stream for hidden cells.
     hide_rng = torch.Generator(device=cfg.device).manual_seed(cfg.seed + 7919)
 
@@ -448,9 +450,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
         optimizer[name] = opt
         if head_cfgs[name].get("cell_hide", 0.0):
             head = model.heads[name]
-            if (head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm")
-                    or hc.get("slot_pos_pe", False)):
-                raise ValueError(f"[{name}] cell_hide needs a slot head without slot_pos_pe and bptt_horizon > 1")
+            if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
+                raise ValueError(f"[{name}] cell_hide needs a slot head and bptt_horizon > 1")
         if head_cfgs[name].get("slot_pred_weight", 0.0):
             head = model.heads[name]
             if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
@@ -698,17 +699,21 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 feats = torch.stack([head.encode(video_data[:, :, i - fb:i, :, :],
                                                  None if enc is None else functools.partial(enc, i))
                                      for i in steps], dim=1)
-                grid = feats
+                grid, cells = feats, None
                 if hcfg.get("cell_hide", 0.0):
-                    feats = _hide_cells(feats, hcfg["cell_hide"], hide_rng)
-                logits, state = head.forward_window(feats, state)          # [B, T, 2]
+                    feats, idx = _hide_cells(feats, hcfg["cell_hide"], hide_rng)
+                    cells = (idx, grid.shape[2])
+                logits, state = head.forward_window(feats, state, cells)   # [B, T, 2]
                 aux = None
+                if (sp is not None or on_grid) and len(steps) > SLOT_PRED_AHEAD:
+                    valid = torch.stack([i < video_len_orig for i in steps], dim=1)
+                    if sp is None:          # prediction off: only log the grid's variance and copy error
+                        goal_stats.setdefault(head_name, []).append(torch.stack(grid_goal(grid, valid)[-2:]))
                 if sp is not None:
                     log, head._pred_log = head._pred_log, None
                     if len(steps) > SLOT_PRED_AHEAD:
-                        valid = torch.stack([i < video_len_orig for i in steps], dim=1)
                         if on_grid:
-                            aux, *stats = sp.grid_loss(log["slots"], grid, valid)
+                            aux, *stats = sp.grid_loss(log["slots"], grid, valid, None if cells is None else cells[0])
                             goal_stats.setdefault(head_name, []).append(torch.stack(stats))
                         else:
                             aux = sp.loss(log["slots"], torch.stack(log["cells"], dim=1), valid)
@@ -889,12 +894,15 @@ def train(cfg, model, traindata_loader, begin_epoch,
                 base = "the average cell everywhere" if goal_stats.get(name) else "nothing changes"
                 print(f"    {name}: prediction error {e_pred:.4f} (1 = no better than '{base}')")
             if goal_stats.get(name):
-                v, c = torch.stack(goal_stats[name]).mean(dim=0).tolist()
+                v, c, *hid = torch.stack(goal_stats[name]).mean(dim=0).tolist()
                 goal_stats[name].clear()
                 shared_writer.log({f"{name}/train/grid_variance": v, f"{name}/train/grid_copy_error": c},
                                   step=e * 1000 + 999)
                 print(f"    {name}: grid variance {v:.4f} (towards 0 = bland), "
                       f"error of copying the current grid {c:.4f} (towards 0 = static)")
+                if hid:
+                    shared_writer.log({f"{name}/train/pred_error_hidden": hid[0]}, step=e * 1000 + 999)
+                    print(f"    {name}: prediction error on the cells hidden from the slots {hid[0]:.4f}")
 
         # Checkpoint
         if (e + 1) % cfg.snapshot_interval == 0:

@@ -21,6 +21,22 @@ def cell_means(patches, n_temp):
     return F.avg_pool2d(x, h // GRID).flatten(2).transpose(1, 2)
 
 
+def grid_goal(grid, valid):
+    """The grid ``[B, T, N, E]`` AHEAD steps later, normalised and without gradient, as goal of ``grid_loss``.
+
+    Returns (goal, its valid steps, its average cell, its variance, error of copying the current grid). The last two
+    show a grid that is made easy: towards 0 it is bland / static.
+    """
+    c = F.layer_norm(grid.detach().float(), grid.shape[-1:])
+    g = c[:, AHEAD:]
+    ok = valid[:, AHEAD:].float()
+    n = ok.sum().clamp_min(1)
+    mean = (g.mean(dim=2) * ok[..., None]).sum(dim=(0, 1)) / n
+    var = (((g - mean) ** 2).mean(dim=(2, 3)) * ok).sum() / n
+    copy = (((g - c[:, :-AHEAD]) ** 2).mean(dim=(2, 3)) * ok).sum() / n / var.clamp_min(1e-6)
+    return g, ok, mean, var, copy
+
+
 class SlotPredictor(nn.Module):
     def __init__(self, slot_dim, out_dim, device, seed, cells=GRID ** 2):
         super().__init__()
@@ -57,19 +73,20 @@ class SlotPredictor(nn.Module):
         ref = ((ref * ok).sum() / ok.sum().clamp_min(1)).clamp_min(1e-6)
         return ((err * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).sum() / ref
 
-    def grid_loss(self, slots, grid, valid):
+    def grid_loss(self, slots, grid, valid, seen=None):
         """Squared error relative to predicting the batch's average cell everywhere (= 1), summed over the steps.
 
-        grid ``[B, T, N, E]``: what the slots read (the goal gets no gradient). Also returns two signs of a grid that
-        is made easy: its variance (towards 0: bland) and the error of copying the current grid (towards 0: static).
+        grid ``[B, T, N, E]``: all cells, hidden ones included. Also returns the goal's variance and copy error.
+        With ``seen`` ``[B, n]``, the cells the slots could read, also the mean error per step on the others.
         """
-        c = F.layer_norm(grid.detach().float(), grid.shape[-1:])
-        g = c[:, AHEAD:]
-        ok = valid[:, AHEAD:].float()
-        n = ok.sum().clamp_min(1)
-        mean = (g.mean(dim=2) * ok[..., None]).sum(dim=(0, 1)) / n
-        var = (((g - mean) ** 2).mean(dim=(2, 3)) * ok).sum() / n
-        copy = (((g - c[:, :-AHEAD]) ** 2).mean(dim=(2, 3)) * ok).sum() / n / var.clamp_min(1e-6)
+        g, ok, mean, var, copy = grid_goal(grid, valid)
         pred = self(slots[:, :-AHEAD].flatten(0, 1)).float().view_as(g) + mean
-        err = ((pred - g) ** 2).mean(dim=(2, 3))
-        return ((err * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).sum() / var.clamp_min(1e-6), var, copy
+        sq = (pred - g) ** 2
+        err = sq.mean(dim=(2, 3))
+        loss = ((err * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).sum() / var.clamp_min(1e-6)
+        if seen is None:
+            return loss, var, copy
+        hid = torch.ones(g.shape[0], 1, g.shape[2], device=g.device).scatter_(2, seen[:, None], 0.)
+        e_hid = (sq.detach().mean(dim=3) * hid).sum(dim=2) / max(g.shape[2] - seen.shape[1], 1)
+        e_hid = ((e_hid * ok).sum(dim=0) / ok.sum(dim=0).clamp_min(1)).mean() / var.clamp_min(1e-6)
+        return loss, var, copy, e_hid
