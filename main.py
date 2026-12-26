@@ -103,7 +103,9 @@ def parse_configs():
     parser.add_argument("--phase", default="train", choices=["train", "test"], help="train or test")
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=123)
-    parser.add_argument("--lr", type=float, default=None, help="Learning rate (overrides config)")
+    parser.add_argument("--lr", type=float, nargs="+", default=None,
+                        help="Learning rate (overrides config): one value for every head, or one per --config. "
+                             "A head whose value differs from the first gets an '_lr<LR>' suffix")
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch_size", type=int, default=None, help="Batch size (overrides config)")
     parser.add_argument("--snapshot_interval", type=int, default=10)
@@ -197,8 +199,12 @@ def parse_configs():
         cfg.VCL = _yaml_vcl
     if args.batch_size is None:
         cfg.batch_size = _yaml_batch
-    if args.lr is None:
-        cfg.lr = _yaml_lr
+    # One value for every head, or one per head; the first is the run's lr (cfg.lr).
+    head_lr = args.lr or [_yaml_lr]
+    if len(head_lr) not in (1, len(args.config)):
+        raise ValueError(f"--lr takes one value or one per --config ({len(args.config)}), got {len(head_lr)}")
+    head_lr = head_lr * len(args.config) if len(head_lr) == 1 else head_lr
+    cfg.lr = head_lr[0]
     if args.num_frames is None:
         cfg.num_frames = _yaml_nf
     if args.mamba_step_grad is None:
@@ -250,12 +256,15 @@ def parse_configs():
         + (f"_pred{'grid' if g == 'grid' else ''}{num(w)}" if w else "")
         + (f"_zoom{num(cfg.train_zoom)}" if cfg.train_zoom != 1.0 else "")
         + (f"_hide{num(q)}" if q else "")
-        for p, sg, b, s, w, g, q in zip(args.config, step_grad, bptt, spread, pred_w, goal, hide)
+        + (f"_lr{num(lr)}" if lr != cfg.lr else "")
+        for p, sg, b, s, w, g, q, lr in zip(args.config, step_grad, bptt, spread, pred_w, goal, hide, head_lr)
     ]
     head_cfgs_flat = []
-    for name, hc, sg, b, s, w, g, q in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w, goal, hide):
+    for name, hc, sg, b, s, w, g, q, lr in zip(cfg._head_names, all_cfgs, step_grad, bptt, spread, pred_w, goal, hide,
+                                               head_lr):
         entry = dict(hc)
         entry["name"] = name
+        entry["lr"] = lr
         entry["mamba_step_grad"] = sg
         entry["bptt_horizon"] = b
         entry["slot_timescale_spread"] = s
@@ -426,7 +435,8 @@ def train(cfg, model, traindata_loader, begin_epoch,
                    "num_slots", "slot_dim", "num_ssm_blocks", "top_k", "eps_random",
                    "use_inverted_attention", "balance_weight",
                    "recency_lambda", "recency_rho", "gumbel_sigma", "mamba_step_grad", "amp_dtype",
-                   "slot_init_std", "bptt_horizon", "slot_pred_weight", "slot_pred_goal", "cell_hide", *_ARCH_DEFAULTS):
+                   "slot_init_std", "bptt_horizon", "slot_pred_weight", "slot_pred_goal", "cell_hide", "lr",
+                   *_ARCH_DEFAULTS):
             if k in hc:
                 head_cfgs[name][k] = hc[k]
 
@@ -443,11 +453,13 @@ def train(cfg, model, traindata_loader, begin_epoch,
 
         # Build head-specific optimizer (only head params, not shared encoder)
         opt, _ = build_optimizer(
-            EasyDict({"lr": cfg.lr}),
+            EasyDict({"lr": head_cfgs[name]["lr"]}),
             model.heads[name],
             None,
         )
         optimizer[name] = opt
+        if head_cfgs[name]["lr"] != cfg.lr:
+            print(f"  [{name}] lr {head_cfgs[name]['lr']:g} (run lr {cfg.lr:g})")
         if head_cfgs[name].get("cell_hide", 0.0):
             head = model.heads[name]
             if head_cfgs[name].get("bptt_horizon", 1) == 1 or head.temporal_type not in ("slotssm", "sparse_slotssm"):
@@ -479,6 +491,9 @@ def train(cfg, model, traindata_loader, begin_epoch,
         opt_sd = (opt_state_dicts or {}).get(name)
         if opt_sd is not None:
             opt.load_state_dict(opt_sd)
+            if opt.param_groups[0]["lr"] != head_cfgs[name]["lr"]:
+                print(f"  [{name}] WARNING: keeps the checkpoint's lr {opt.param_groups[0]['lr']:g}, "
+                      f"not --lr {head_cfgs[name]['lr']:g}")
 
         autocast_ctx[name] = _autocast_for(head_cfgs[name].get("amp_dtype", "fp32"), amp_ctx)
 

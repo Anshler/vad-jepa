@@ -212,7 +212,7 @@ Use the same flags as the stopped run plus `--epoch <last saved epoch>`. Data or
 | `--epochs` | `200` | Total training epochs |
 | `--epoch` | `-1` | Resume epoch (train) or eval epoch (test) |
 | `--batch_size` | from config | Override batch size |
-| `--lr` | from config | Override learning rate |
+| `--lr` | from first config | Override learning rate: one value for all heads, or one per `--config`. The first value is the run's lr; a head whose value differs from it gets an `_lr<LR>` suffix (`5e-06` → `_lr5e-06`, `2.5e-05` → `_lr2p5e-05`), so put the baseline lr first and pass the same list to resume or test. A resumed head keeps its checkpoint's lr |
 | `--train_encoder` | off | Jointly fine-tune the V-JEPA encoder |
 | `--enable_validation` | from config | Run validation during training |
 | `--validation_epoch_step` | from config | Validate every N epochs |

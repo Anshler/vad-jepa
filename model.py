@@ -923,6 +923,8 @@ class SlotSSMBlock(nn.Module):
         slot_timescale_spread: float = 1.0,
         # Heads of the inverted cross-attention (SlotSSM uses 1). None = num_heads.
         inverted_attn_heads: int | None = None,
+        # Mamba2 head size of the per-slot SSM; slots narrower than 256 need a smaller one.
+        mamba_headdim: int = 64,
     ):
         super().__init__()
         _require_mamba()
@@ -1259,7 +1261,7 @@ class SlotSSMBlock(nn.Module):
         kw = dict(d_model=slot_dim, d_state=mamba_d_state, d_conv=mamba_d_conv,
                   expand=mamba_expand, layer_idx=block_idx)
         if mamba_version == "mamba2":
-            kw["headdim"] = 64
+            kw["headdim"] = mamba_headdim
             # Reference asserts this constraint (slotssm.py:153)
             assert (slot_dim * mamba_expand / kw["headdim"]) % 8 == 0, (
                 f"Mamba2 requires (d_model * expand / headdim) %% 8 == 0, "
@@ -2092,6 +2094,8 @@ class SlotSSMTemporalModel(nn.Module):
         slot_timescale_spread: float = 1.0,
         # Heads of the inverted cross-attention (see SlotSSMBlock). None = num_heads.
         inverted_attn_heads: int | None = None,
+        # Mamba2 head size of the per-slot SSM (see SlotSSMBlock).
+        mamba_headdim: int = 64,
     ):
         super().__init__()
         _require_mamba()
@@ -2129,6 +2133,7 @@ class SlotSSMTemporalModel(nn.Module):
                 eps_random=eps_random if top_k is not None else 0.0,
                 use_inverted_attention=use_inverted_attention,
                 inverted_attn_heads=inverted_attn_heads,
+                mamba_headdim=mamba_headdim,
                 balance_weight=balance_weight if top_k is not None else 0.0,
                 num_slots=num_slots,
                 recency_lambda=recency_lambda if top_k is not None else 0.0,
@@ -2384,6 +2389,8 @@ class ClsVJEPA(nn.Module):
         # Inverted attention (SlotSSM reference repo style)
         use_inverted_attention: bool = False,
         inverted_attn_heads: int | None = None,
+        # Mamba2 head size of the per-slot SSM (see SlotSSMBlock).
+        mamba_headdim: int = 64,
         # Multiplies the cross-attention logits before the softmax. 1.0 = neutral.
         # Applies to dense and sparse alike (shared block). See findings 15.9.
         logit_scale: float = 1.0,
@@ -2537,6 +2544,7 @@ class ClsVJEPA(nn.Module):
                 eps_random=eps_random if is_sparse else 0.0,
                 use_inverted_attention=use_inverted_attention,
                 inverted_attn_heads=inverted_attn_heads,
+                mamba_headdim=mamba_headdim,
                 balance_weight=balance_weight if is_sparse else 0.0,
                 recency_lambda=recency_lambda if is_sparse else 0.0,
                 recency_rho=recency_rho,
@@ -3047,6 +3055,7 @@ class MultiHeadVJEPA(nn.Module):
                 gumbel_sigma=head_cfg.get("gumbel_sigma", 0.0),
                 use_inverted_attention=head_cfg.get("use_inverted_attention", False),
                 inverted_attn_heads=head_cfg.get("inverted_attn_heads"),
+                mamba_headdim=head_cfg.get("mamba_headdim", 64),
                 logit_scale=head_cfg.get("logit_scale", 1.0),
                 logit_scale_learnable=head_cfg.get("logit_scale_learnable", False),
                 slot_input_gain=head_cfg.get("slot_input_gain", False),
@@ -3147,6 +3156,7 @@ def build_cls_vjepa(cfg) -> ClsVJEPA:
         gumbel_sigma=cfg.get("gumbel_sigma", 0.0),
         use_inverted_attention=cfg.get("use_inverted_attention", False),
         inverted_attn_heads=cfg.get("inverted_attn_heads"),
+        mamba_headdim=cfg.get("mamba_headdim", 64),
         logit_scale=cfg.get("logit_scale", 1.0),
         logit_scale_learnable=cfg.get("logit_scale_learnable", False),
         slot_input_gain=cfg.get("slot_input_gain", False),
